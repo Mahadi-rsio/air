@@ -128,6 +128,7 @@ type clientSessionState struct {
 	txHasDDL          bool
 	bufTracker        *SessionBufferTracker
 	touchActivity     func()
+	queryCPUStartUs   uint64
 }
 
 func (st *clientSessionState) beginQueryContext() (context.Context, func()) {
@@ -633,6 +634,27 @@ func (p *TenantPool) updateTxCount(st *clientSessionState) {
 
 func (p *TenantPool) recordQueryMetrics(st *clientSessionState, qStart time.Time, poolWaitUs, bytesIn uint64, rstats relayStats, hadErr bool, count uint64, queryType string) {
 	durUs := uint64(time.Since(qStart).Microseconds())
+	var cpuUs uint64
+	if st != nil && st.queryCPUStartUs > 0 {
+		endCPU := threadCPUTimeUs()
+		if endCPU > st.queryCPUStartUs {
+			delta := endCPU - st.queryCPUStartUs
+			// Clamp to wall-clock duration in case the goroutine migrated across OS threads.
+			if durUs > 0 && delta > durUs {
+				delta = durUs
+			}
+			cpuUs = delta
+		}
+	}
+	ramBytes := bytesIn + rstats.bytesOut
+	if rstats.dataRowBytes > rstats.bytesOut {
+		ramBytes = bytesIn + rstats.dataRowBytes
+	}
+	if st != nil && st.bufTracker != nil {
+		if used := st.bufTracker.UsedBytes(); used > 0 {
+			ramBytes += uint64(used)
+		}
+	}
 	if st.metrics != nil {
 		st.metrics.RecordQuery(p.tenantID, st.startupUser, durUs, poolWaitUs, bytesIn, rstats.bytesOut, rstats.rowsReturned, rstats.dataRowBytes, hadErr, count)
 	}
@@ -646,6 +668,8 @@ func (p *TenantPool) recordQueryMetrics(st *clientSessionState, qStart time.Time
 			BandwidthBytes: bytesIn + rstats.bytesOut,
 			QueryTimeUs:    durUs,
 			QueryType:      queryType,
+			RAMBytes:       ramBytes,
+			CPUTimeUs:      cpuUs,
 		})
 	}
 }
@@ -1048,6 +1072,7 @@ func (p *TenantPool) tryExecuteOnReadEngine(ctx context.Context, st *clientSessi
 
 func (p *TenantPool) handleSimpleQuery(st *clientSessionState, mbody []byte) bool {
 	qStart := time.Now()
+	st.queryCPUStartUs = threadCPUTimeUs()
 	bytesIn := uint64(5 + len(mbody))
 	qctx, endQuery := st.beginQueryContext()
 	defer endQuery()
@@ -1216,6 +1241,7 @@ type extMsg struct {
 
 func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType byte, terminatorBody []byte, extBatch *[]extMsg, extBatchBytes *int) bool {
 	qStart := time.Now()
+	st.queryCPUStartUs = threadCPUTimeUs()
 	qctx, endQuery := st.beginQueryContext()
 	defer endQuery()
 	*extBatch = append(*extBatch, extMsg{msgType: terminatorType, body: terminatorBody})

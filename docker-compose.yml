@@ -43,7 +43,7 @@ services:
       - air_pageserver_data:/var/lib/air-pageserver
       - "${AIR_PAGESERVER_TLS_DIR:?Set the service certificate directory}:/run/air-tls:ro"
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9091'"]
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 9091"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -92,7 +92,7 @@ services:
       - air_server_data:/var/lib/air
       - "${AIR_SERVER_TLS_DIR:?Set the service certificate directory}:/run/air-tls:ro"
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9090'"]
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 9090"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -124,7 +124,7 @@ services:
       - air_read_engine_data:/var/lib/air-read-engine
       - "${AIR_READ_ENGINE_TLS_DIR:?Set the service certificate directory}:/run/air-tls:ro"
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9092'"]
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 9092"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -171,7 +171,7 @@ services:
       - air_gateway_metering:/var/lib/air-gateway
       - "${AIR_GATEWAY_TLS_DIR:?Set the gateway certificate directory}:/run/air-tls:ro"
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8081'"]
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8081"]
       interval: 5s
       timeout: 3s
       retries: 10

@@ -123,6 +123,8 @@ type ControlPlane struct {
 	coldMu               sync.Mutex
 	coldQueueStarted     bool
 	coldPending          map[string]bool
+	coldTimers           map[string]*time.Timer
+	offloadDelay         time.Duration
 	coldQueueCh          chan coldOffloadJob
 	coldRetryDelay       time.Duration
 	coldMaxAttempts      int
@@ -385,27 +387,45 @@ func (cp *ControlPlane) getTenantGeneration(ctx context.Context, tenantID string
 }
 
 func (cp *ControlPlane) preloadPageserverTenant(ctx context.Context, tenantID string, epoch int64, wrappedDEK string) {
+	gen := cp.getTenantGeneration(ctx, tenantID)
+	_, _ = cp.preloadPageserverTenantWithGen(ctx, tenantID, epoch, gen, wrappedDEK)
+}
+
+func (cp *ControlPlane) preloadPageserverTenantWithGen(ctx context.Context, tenantID string, epoch int64, gen, wrappedDEK string) (uint64, bool) {
 	if cp.kms != nil && wrappedDEK != "" {
 		_ = cp.kms.LoadWrappedDEK(tenantID, wrappedDEK)
 	}
 	ps := cp.getPageserver()
 	if ps == nil {
-		return
+		return 0, false
 	}
-	gen := cp.getTenantGeneration(ctx, tenantID)
-	_, _ = ps.EnsureTenant(ctx, tenantID, epoch, gen, true, wrappedDEK)
+	lastLSN, err := ps.EnsureTenant(ctx, tenantID, epoch, gen, true, wrappedDEK)
+	if err != nil {
+		return 0, false
+	}
+	return lastLSN, true
 }
 
 func (cp *ControlPlane) ensurePageserverBootstrapAndWAL(ctx context.Context, tenantID string, rt *cell.TenantRuntime) error {
+	gen := cp.getTenantGeneration(ctx, tenantID)
+	return cp.ensurePageserverBootstrapAndWALWithGen(ctx, tenantID, rt, gen, 0, false)
+}
+
+func (cp *ControlPlane) ensurePageserverBootstrapAndWALWithGen(ctx context.Context, tenantID string, rt *cell.TenantRuntime, gen string, preloadedLSN uint64, hasPreloaded bool) error {
 	ps := cp.getPageserver()
 	if ps == nil || rt == nil {
 		return nil
 	}
 
-	gen := cp.getTenantGeneration(ctx, tenantID)
-	lastLSN, err := ps.EnsureTenant(ctx, tenantID, rt.FencingEpoch, gen, true, "")
-	if err != nil {
-		return err
+	var lastLSN uint64
+	if hasPreloaded {
+		lastLSN = preloadedLSN
+	} else {
+		var err error
+		lastLSN, err = ps.EnsureTenant(ctx, tenantID, rt.FencingEpoch, gen, true, "")
+		if err != nil {
+			return err
+		}
 	}
 	if lastLSN == 0 && rt.PGData != "" && rt.SockDir != "" && rt.Port > 0 {
 		connStr := fmt.Sprintf("host=%s port=%d user=postgres dbname=postgres", rt.SockDir, rt.Port)
@@ -1099,11 +1119,11 @@ func (cp *ControlPlane) WakeTenant(ctx context.Context, tenantID string) (direct
 		var curState string
 		var curPort int
 		var epoch int64
-		var wrappedDEK, generation string
+		var wrappedDEK, generation, appPasswordEnc string
 		if qErr := cp.db.QueryRow(ctx,
-			`SELECT state, direct_port, fencing_epoch, COALESCE(wrapped_dek, ''), COALESCE(generation, '') FROM clusters WHERE tenant_id = $1`,
+			`SELECT state, direct_port, fencing_epoch, COALESCE(wrapped_dek, ''), COALESCE(generation, ''), COALESCE(app_password_enc, '') FROM clusters WHERE tenant_id = $1`,
 			tenantID,
-		).Scan(&curState, &curPort, &epoch, &wrappedDEK, &generation); qErr != nil {
+		).Scan(&curState, &curPort, &epoch, &wrappedDEK, &generation, &appPasswordEnc); qErr != nil {
 			return nil, qErr
 		}
 		if curState != "SUSPENDED" && curState != "ACTIVE" {
@@ -1115,6 +1135,9 @@ func (cp *ControlPlane) WakeTenant(ctx context.Context, tenantID string) (direct
 			 WHERE tenant_id = $1 AND state IN ('pending', 'running')`,
 			tenantID,
 		)
+		if wrappedDEK != "" {
+			_ = cp.kms.LoadWrappedDEK(tenantID, wrappedDEK)
+		}
 		if ps := cp.getPageserver(); ps != nil && generation != "" {
 			ps.SetTenantGeneration(ctx, tenantID, generation)
 		}
@@ -1123,9 +1146,6 @@ func (cp *ControlPlane) WakeTenant(ctx context.Context, tenantID string) (direct
 		var restoreDur, preloadDur, startDur, psWalDur time.Duration
 		if !hasLocal {
 			restoreStart := time.Now()
-			if wrappedDEK != "" {
-				_ = cp.kms.LoadWrappedDEK(tenantID, wrappedDEK)
-			}
 			if ps := cp.getPageserver(); ps != nil && cp.agent.HasAirSmgr() && ps.HasMetadataSkeleton(ctx, tenantID) {
 				pgDataDir, pdErr := cp.agent.TenantPGDataDir(tenantID)
 				if pdErr != nil {
@@ -1145,10 +1165,19 @@ func (cp *ControlPlane) WakeTenant(ctx context.Context, tenantID string) (direct
 			}
 			restoreDur = time.Since(restoreStart)
 		}
+		var preloadedLSN uint64
+		var hasPreloaded bool
 		if cp.getPageserver() != nil {
 			preloadBegin := time.Now()
-			cp.preloadPageserverTenant(ctx, tenantID, epoch, wrappedDEK)
-			_ = cp.agent.WriteTenantConfigs(tenantID)
+			preloadedLSN, hasPreloaded = cp.preloadPageserverTenantWithGen(ctx, tenantID, epoch, generation, wrappedDEK)
+			// Only rewrite postgresql.conf/pg_hba.conf on cold restore (or if missing) to avoid fsync overhead on warm wakes.
+			if !hasLocal {
+				_ = cp.agent.WriteTenantConfigs(tenantID)
+			} else if pgDataDir, pdErr := cp.agent.TenantPGDataDir(tenantID); pdErr == nil {
+				if _, statErr := os.Stat(filepath.Join(pgDataDir, "postgresql.conf")); statErr != nil {
+					_ = cp.agent.WriteTenantConfigs(tenantID)
+				}
+			}
 			preloadDur = time.Since(preloadBegin)
 		}
 		startBegin := time.Now()
@@ -1158,8 +1187,17 @@ func (cp *ControlPlane) WakeTenant(ctx context.Context, tenantID string) (direct
 			return nil, sErr
 		}
 		psWalBegin := time.Now()
-		if err := cp.ensurePageserverBootstrapAndWAL(ctx, tenantID, rt); err != nil {
-			log.Printf("[pageserver] wake walreceiver for %s failed: %v", tenantID, err)
+		if hasPreloaded && preloadedLSN > 0 {
+			// Already bootstrapped: attach WAL receiver asynchronously so write wake returns immediately.
+			go func(tid string, runtimeCopy *cell.TenantRuntime, g string, lsn uint64) {
+				if err := cp.ensurePageserverBootstrapAndWALWithGen(context.Background(), tid, runtimeCopy, g, lsn, true); err != nil {
+					log.Printf("[pageserver] async wake walreceiver for %s failed: %v", tid, err)
+				}
+			}(tenantID, rt, generation, preloadedLSN)
+		} else {
+			if err := cp.ensurePageserverBootstrapAndWALWithGen(ctx, tenantID, rt, generation, preloadedLSN, hasPreloaded); err != nil {
+				log.Printf("[pageserver] wake walreceiver for %s failed: %v", tenantID, err)
+			}
 		}
 		psWalDur = time.Since(psWalBegin)
 		log.Printf("[wake] tenant=%s local_pgdata=%v restore=%v preload=%v start=%v ps_wal=%v total=%v",
@@ -1172,9 +1210,13 @@ func (cp *ControlPlane) WakeTenant(ctx context.Context, tenantID string) (direct
 		}
 		cp.emitTenantEvent(ctx, tenantID, tenantEventUpsert, "ACTIVE", rt.Port, 1)
 		cp.TouchTenantActivity(tenantID)
-		_, _, _, pw, credErr := cp.GetTenantRouteAndCredentials(ctx, tenantID)
-		if credErr != nil {
-			return nil, credErr
+		var pw string
+		if appPasswordEnc != "" {
+			if raw, decErr := base64.StdEncoding.DecodeString(appPasswordEnc); decErr == nil {
+				if pt, ptErr := cp.kms.DecryptObject(tenantID, 1, "app_password", raw); ptErr == nil {
+					pw = string(pt)
+				}
+			}
 		}
 		return struct {
 			port     int

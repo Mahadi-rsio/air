@@ -304,3 +304,95 @@ func TestAggregateMeteringEntries(t *testing.T) {
 		t.Fatalf("unexpected tenant_b delta: %+v", deltas[1])
 	}
 }
+
+func TestParseMeteringLine_Legacy5FieldsAndV2(t *testing.T) {
+	legacyLine := "2026-11-22T16:05:01.123456Z\tdb_legacy\t512\t1200\tSELECT\n"
+	parsedLegacy, err := ParseMeteringLine(legacyLine)
+	if err != nil {
+		t.Fatalf("ParseMeteringLine(legacy) failed: %v", err)
+	}
+	if parsedLegacy.DBID != "db_legacy" || parsedLegacy.BandwidthBytes != 512 || parsedLegacy.QueryTimeUs != 1200 || parsedLegacy.RAMBytes != 0 || parsedLegacy.CPUTimeUs != 0 {
+		t.Fatalf("unexpected legacy parsed entry: %+v", parsedLegacy)
+	}
+
+	v2 := MeteringEntry{
+		Date:           time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC),
+		DBID:           "db_v2",
+		BandwidthBytes: 2048,
+		QueryTimeUs:    4500,
+		QueryType:      "SELECT",
+		RAMBytes:       65536,
+		CPUTimeUs:      1850,
+	}
+	line := FormatMeteringLine(v2)
+	parsedV2, err := ParseMeteringLine(line)
+	if err != nil {
+		t.Fatalf("ParseMeteringLine(v2) failed: %v", err)
+	}
+	if parsedV2 != v2 {
+		t.Fatalf("round-trip mismatch: got %+v want %+v", parsedV2, v2)
+	}
+}
+
+func TestMeteringRAMAndCPUTracking(t *testing.T) {
+	dir := t.TempDir()
+	saver := &mockMeteringSaver{}
+	ml, err := NewMeteringLogger(dir, 1024*1024, time.Hour, saver)
+	if err != nil {
+		t.Fatalf("NewMeteringLogger: %v", err)
+	}
+
+	pm := NewPoolManager(4, 30)
+	pm.SetMeteringLogger(ml)
+	pool := pm.GetOrCreate(TenantRoute{TenantID: "db_res_1", Host: "127.0.0.1", Port: 5432}, nil)
+
+	budget := NewBufferBudget(1024 * 1024)
+	tracker := budget.NewSession(128*1024, 64)
+	_ = tracker.Reserve(4096)
+	defer tracker.ReleaseAll()
+
+	st := &clientSessionState{
+		startupUser:     "app_user",
+		bufTracker:      tracker,
+		queryCPUStartUs: threadCPUTimeUs(),
+	}
+	// Burn a tiny bit of CPU so threadCPUTimeUs advances on Linux.
+	sum := 0
+	for i := 0; i < 50000; i++ {
+		sum += i
+	}
+	_ = sum
+	pool.recordQueryMetrics(st, time.Now().Add(-5*time.Millisecond), 0, 256, relayStats{bytesOut: 1024, dataRowBytes: 2048}, false, 1, "SELECT")
+
+	if err := ml.FlushNow(context.Background()); err != nil {
+		t.Fatalf("FlushNow: %v", err)
+	}
+	got := saver.AllEntries()
+	if len(got) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(got))
+	}
+	e := got[0]
+	// RAM = bytesIn(256) + max(bytesOut=1024, dataRowBytes=2048) + sessionBuf(4096) = 6400
+	if e.RAMBytes != 6400 {
+		t.Fatalf("expected RAMBytes=6400, got %d", e.RAMBytes)
+	}
+	if e.QueryTimeUs == 0 {
+		t.Fatalf("expected positive QueryTimeUs, got 0")
+	}
+	if e.CPUTimeUs > e.QueryTimeUs {
+		t.Fatalf("expected CPUTimeUs (%d) <= QueryTimeUs (%d)", e.CPUTimeUs, e.QueryTimeUs)
+	}
+
+	deltas := AggregateMeteringEntries([]MeteringEntry{
+		{DBID: "db_res_1", BandwidthBytes: 500, QueryTimeUs: 1000, QueryType: "SELECT", RAMBytes: 4096, CPUTimeUs: 300},
+		{DBID: "db_res_1", BandwidthBytes: 800, QueryTimeUs: 2500, QueryType: "INSERT", RAMBytes: 16384, CPUTimeUs: 900},
+	})
+	if len(deltas) != 1 {
+		t.Fatalf("expected 1 delta, got %d", len(deltas))
+	}
+	d := deltas[0]
+	if d.QueryTimeUs != 3500 || d.RAMBytes != 20480 || d.PeakRAMBytes != 16384 || d.CPUTimeUs != 1200 {
+		t.Fatalf("unexpected aggregated resource delta: %+v", d)
+	}
+}
+

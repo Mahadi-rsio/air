@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
-# Stage 1: Build air-server Go binary
-FROM golang:1.26-bookworm AS go-builder
+# Stage 1: Build air-server static Go binary
+FROM golang:1.26-alpine AS go-builder
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod \
@@ -13,12 +13,12 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/air-server ./cmd/air-server
 
-# Stage 2: Build patched PostgreSQL 17.12 (smgr_hook) + supautils + air_smgr
-FROM debian:bookworm-slim AS pg-builder
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl bzip2 patch git build-essential pkg-config \
-    bison flex libreadline-dev zlib1g-dev libssl-dev libxml2-dev uuid-dev libossp-uuid-dev \
+# Stage 2: Build patched PostgreSQL 17.12 (smgr_hook) + supautils + air_smgr on Alpine (musl)
+FROM alpine:3.21 AS pg-builder
+RUN apk add --no-cache \
+    ca-certificates curl bzip2 patch git build-base pkgconf \
+    bison flex readline-dev zlib-dev openssl-dev libxml2-dev \
+    ossp-uuid-dev icu-dev linux-headers \
     && curl -fsSL --retry 5 --retry-all-errors https://ftp.postgresql.org/pub/source/v17.12/postgresql-17.12.tar.bz2 -o /tmp/pg17.tar.bz2 \
     && tar -xjf /tmp/pg17.tar.bz2 -C /tmp \
     && rm -f /tmp/pg17.tar.bz2
@@ -42,19 +42,24 @@ RUN make -C /tmp/air_smgr PG_CONFIG=/usr/lib/postgresql/17/bin/pg_config clean \
     && make -C /tmp/air_smgr PG_CONFIG=/usr/lib/postgresql/17/bin/pg_config install \
     && rm -rf /tmp/air_smgr
 
-# Stage 3: Production AIR single-cell runtime with patched PostgreSQL 17 + supautils + air_smgr
-FROM debian:bookworm-slim
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl gnupg zstd gosu \
-    libreadline8 zlib1g libssl3 libxml2 libossp-uuid16 libcurl4 \
-    && install -d /usr/share/postgresql-common/pgdg \
-    && curl -fsSL --retry 5 --retry-all-errors https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
-    && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
-    && apt-get update && apt-get install -y --no-install-recommends \
-    postgresql-17 postgresql-contrib-17 \
-    && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /var/lib/air && chown -R postgres:postgres /var/lib/air && chmod 0755 /var/lib/air
+# Strip debug symbols and remove build-only headers/docs/static archives from PG17 install
+RUN rm -rf /usr/lib/postgresql/17/include \
+    /usr/lib/postgresql/17/share/doc \
+    /usr/lib/postgresql/17/share/man \
+    /usr/lib/postgresql/17/lib/pgxs \
+    && find /usr/lib/postgresql/17/lib -name '*.a' -delete \
+    && find /usr/lib/postgresql/17/bin /usr/lib/postgresql/17/lib -type f -exec strip --strip-unneeded {} + 2>/dev/null || true
+
+# Stage 3: Minimal Alpine runtime with patched PostgreSQL 17 + supautils + air_smgr (~90-110 MB)
+FROM alpine:3.21
+RUN apk add --no-cache \
+    ca-certificates zstd su-exec tzdata \
+    readline zlib libcrypto3 libssl3 libxml2 ossp-uuid icu-libs \
+    && addgroup -S -g 70 postgres \
+    && adduser -S -D -H -u 70 -G postgres postgres \
+    && mkdir -p /var/lib/air /run/postgresql \
+    && chown -R postgres:postgres /var/lib/air /run/postgresql \
+    && chmod 0755 /var/lib/air
 
 COPY --from=pg-builder /usr/lib/postgresql/17 /usr/lib/postgresql/17
 COPY --from=go-builder /out/air-server /usr/local/bin/air-server
@@ -64,7 +69,8 @@ COPY migrations/ /app/migrations/
 
 WORKDIR /app
 ENV AIR_DATA_DIR=/var/lib/air \
-    AIR_PG_BIN_DIR=/usr/lib/postgresql/17/bin
+    AIR_PG_BIN_DIR=/usr/lib/postgresql/17/bin \
+    PATH="/usr/lib/postgresql/17/bin:${PATH}"
 
 EXPOSE 9090
 ENTRYPOINT ["/usr/local/bin/air-entrypoint.sh"]

@@ -51,6 +51,8 @@ type MeteringEntry struct {
 	BandwidthBytes uint64
 	QueryTimeUs    uint64
 	QueryType      string
+	RAMBytes       uint64
+	CPUTimeUs      uint64
 }
 
 // MeteringSaver persists parsed metering entries to durable storage.
@@ -77,6 +79,10 @@ type TenantUsageDelta struct {
 	BandwidthBytes uint64
 	ReadQueries    uint64
 	WriteQueries   uint64
+	QueryTimeUs    uint64
+	RAMBytes       uint64
+	PeakRAMBytes   uint64
+	CPUTimeUs      uint64
 }
 
 // IsWriteQueryType returns true if a normalized QueryType represents a mutating/write query.
@@ -100,7 +106,7 @@ func IsReadQueryType(queryType string) bool {
 }
 
 // AggregateMeteringEntries aggregates raw MeteringEntry records per tenant (DBID)
-// into bandwidth, read query count, and write query count deltas, sorted by TenantID.
+// into bandwidth, query counts, query time, RAM usage, and CPU time deltas, sorted by TenantID.
 func AggregateMeteringEntries(entries []MeteringEntry) []TenantUsageDelta {
 	if len(entries) == 0 {
 		return nil
@@ -117,6 +123,12 @@ func AggregateMeteringEntries(entries []MeteringEntry) []TenantUsageDelta {
 			byTenant[tid] = d
 		}
 		d.BandwidthBytes += e.BandwidthBytes
+		d.QueryTimeUs += e.QueryTimeUs
+		d.RAMBytes += e.RAMBytes
+		if e.RAMBytes > d.PeakRAMBytes {
+			d.PeakRAMBytes = e.RAMBytes
+		}
+		d.CPUTimeUs += e.CPUTimeUs
 		if IsWriteQueryType(e.QueryType) {
 			d.WriteQueries++
 		} else if IsReadQueryType(e.QueryType) {
@@ -184,8 +196,16 @@ func (s *PGMeteringSaver) ensureConnLocked(ctx context.Context) (*pgx.Conn, erro
 				read_queries BIGINT NOT NULL DEFAULT 0,
 				write_queries BIGINT NOT NULL DEFAULT 0,
 				storage_bytes BIGINT NOT NULL DEFAULT 0,
+				query_time_us BIGINT NOT NULL DEFAULT 0,
+				ram_bytes BIGINT NOT NULL DEFAULT 0,
+				peak_ram_bytes BIGINT NOT NULL DEFAULT 0,
+				cpu_time_us BIGINT NOT NULL DEFAULT 0,
 				updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 			)`,
+			`ALTER TABLE tenant_usage ADD COLUMN IF NOT EXISTS query_time_us BIGINT NOT NULL DEFAULT 0`,
+			`ALTER TABLE tenant_usage ADD COLUMN IF NOT EXISTS ram_bytes BIGINT NOT NULL DEFAULT 0`,
+			`ALTER TABLE tenant_usage ADD COLUMN IF NOT EXISTS peak_ram_bytes BIGINT NOT NULL DEFAULT 0`,
+			`ALTER TABLE tenant_usage ADD COLUMN IF NOT EXISTS cpu_time_us BIGINT NOT NULL DEFAULT 0`,
 			`CREATE TABLE IF NOT EXISTS metering_batch_receipts (
 				batch_id TEXT PRIMARY KEY,
 				gateway_id TEXT NOT NULL,
@@ -311,13 +331,20 @@ func (s *PGMeteringSaver) SaveMeteringBatchWithReceipt(ctx context.Context, batc
 	}
 
 	const upsertSQL = `
-		INSERT INTO tenant_usage (tenant_id, bandwidth_bytes, read_queries, write_queries, storage_bytes, updated_at)
-		VALUES ($1, $2, $3, $4, $5, now())
+		INSERT INTO tenant_usage (
+			tenant_id, bandwidth_bytes, read_queries, write_queries, storage_bytes,
+			query_time_us, ram_bytes, peak_ram_bytes, cpu_time_us, updated_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $7, $8, $9, $10, now())
 		ON CONFLICT (tenant_id) DO UPDATE SET
 			bandwidth_bytes = tenant_usage.bandwidth_bytes + EXCLUDED.bandwidth_bytes,
 			read_queries    = tenant_usage.read_queries + EXCLUDED.read_queries,
 			write_queries   = tenant_usage.write_queries + EXCLUDED.write_queries,
 			storage_bytes   = CASE WHEN $6 THEN EXCLUDED.storage_bytes ELSE tenant_usage.storage_bytes END,
+			query_time_us   = tenant_usage.query_time_us + EXCLUDED.query_time_us,
+			ram_bytes       = tenant_usage.ram_bytes + EXCLUDED.ram_bytes,
+			peak_ram_bytes  = GREATEST(tenant_usage.peak_ram_bytes, EXCLUDED.peak_ram_bytes),
+			cpu_time_us     = tenant_usage.cpu_time_us + EXCLUDED.cpu_time_us,
 			updated_at      = now()
 	`
 	for _, u := range updates {
@@ -330,6 +357,10 @@ func (s *PGMeteringSaver) SaveMeteringBatchWithReceipt(ctx context.Context, batc
 			int64(u.delta.WriteQueries),
 			int64(u.storage),
 			u.hasStorage,
+			int64(u.delta.QueryTimeUs),
+			int64(u.delta.RAMBytes),
+			int64(u.delta.PeakRAMBytes),
+			int64(u.delta.CPUTimeUs),
 		); err != nil {
 			return fmt.Errorf("upsert tenant_usage (%s) failed: %w", u.delta.TenantID, err)
 		}
@@ -404,7 +435,7 @@ func ClassifyQueryType(sql string) string {
 }
 
 // FormatMeteringLine formats a MeteringEntry as a single tab-separated log line:
-// date  db_id  bandwidth  query_time  query_type
+// date  db_id  bandwidth  query_time_us  query_type  ram_bytes  cpu_time_us
 func FormatMeteringLine(e MeteringEntry) string {
 	dbID := strings.TrimSpace(e.DBID)
 	if dbID == "" {
@@ -418,20 +449,22 @@ func FormatMeteringLine(e MeteringEntry) string {
 	if ts.IsZero() {
 		ts = time.Now().UTC()
 	}
-	return fmt.Sprintf("%s\t%s\t%d\t%d\t%s\n",
+	return fmt.Sprintf("%s\t%s\t%d\t%d\t%s\t%d\t%d\n",
 		ts.UTC().Format(time.RFC3339Nano),
 		dbID,
 		e.BandwidthBytes,
 		e.QueryTimeUs,
 		qType,
+		e.RAMBytes,
+		e.CPUTimeUs,
 	)
 }
 
-// ParseMeteringLine parses a single metering log line into a MeteringEntry.
+// ParseMeteringLine parses a single metering log line (5-field legacy or 7-field v2) into a MeteringEntry.
 func ParseMeteringLine(line string) (MeteringEntry, error) {
 	fields := strings.Fields(line)
-	if len(fields) != 5 {
-		return MeteringEntry{}, fmt.Errorf("expected 5 fields, got %d", len(fields))
+	if len(fields) != 5 && len(fields) != 7 {
+		return MeteringEntry{}, fmt.Errorf("expected 5 or 7 fields, got %d", len(fields))
 	}
 	ts, err := time.Parse(time.RFC3339Nano, fields[0])
 	if err != nil {
@@ -448,12 +481,25 @@ func ParseMeteringLine(line string) (MeteringEntry, error) {
 	if err != nil {
 		return MeteringEntry{}, fmt.Errorf("invalid query_time %q: %w", fields[3], err)
 	}
+	var ramBytes, cpuUs uint64
+	if len(fields) == 7 {
+		ramBytes, err = strconv.ParseUint(fields[5], 10, 64)
+		if err != nil {
+			return MeteringEntry{}, fmt.Errorf("invalid ram_bytes %q: %w", fields[5], err)
+		}
+		cpuUs, err = strconv.ParseUint(fields[6], 10, 64)
+		if err != nil {
+			return MeteringEntry{}, fmt.Errorf("invalid cpu_time_us %q: %w", fields[6], err)
+		}
+	}
 	return MeteringEntry{
 		Date:           ts.UTC(),
 		DBID:           fields[1],
 		BandwidthBytes: bw,
 		QueryTimeUs:    qt,
 		QueryType:      fields[4],
+		RAMBytes:       ramBytes,
+		CPUTimeUs:      cpuUs,
 	}, nil
 }
 

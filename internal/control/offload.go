@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/Mahadi-rsio/air/internal/fencing"
@@ -40,7 +41,41 @@ func (cp *ControlPlane) shouldEvictLocalOnSuspend() bool {
 	return cp.evictOnSuspend || os.Getenv("AIR_EVICT_ON_SUSPEND") == "true"
 }
 
+// SetOffloadDelay configures a grace period between suspending a tenant (stopping PG17)
+// and evicting its local PGDATA/LFC caches to R2. Useful with aggressive idle timeouts (e.g. 30s)
+// so repeat write wakes hit fast local warm wakes while RAM/CPU are still freed immediately.
+func (cp *ControlPlane) SetOffloadDelay(d time.Duration) {
+	cp.coldMu.Lock()
+	cp.offloadDelay = d
+	cp.coldMu.Unlock()
+}
+
+func (cp *ControlPlane) effectiveOffloadDelay() time.Duration {
+	cp.coldMu.Lock()
+	d := cp.offloadDelay
+	cp.coldMu.Unlock()
+	if d > 0 {
+		return d
+	}
+	if raw := strings.TrimSpace(os.Getenv("AIR_OFFLOAD_DELAY")); raw != "" {
+		if parsed, err := time.ParseDuration(raw); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	return 0
+}
+
 func (cp *ControlPlane) cancelActiveOffload(tenantID string) {
+	cp.coldMu.Lock()
+	if cp.coldTimers != nil {
+		if t, ok := cp.coldTimers[tenantID]; ok {
+			t.Stop()
+			delete(cp.coldTimers, tenantID)
+			delete(cp.coldPending, tenantID)
+		}
+	}
+	cp.coldMu.Unlock()
+
 	cp.offloadMu.Lock()
 	cancel, ok := cp.activeOffloadCancels[tenantID]
 	cp.offloadMu.Unlock()
@@ -288,6 +323,8 @@ func (cp *ControlPlane) enqueueColdOffloadJob(job coldOffloadJob) {
 	if err := tenant.ValidateID(job.tenantID); err != nil {
 		return
 	}
+	delay := cp.effectiveOffloadDelay()
+
 	cp.coldMu.Lock()
 	if !cp.coldQueueStarted || cp.coldQueueCh == nil {
 		cp.coldMu.Unlock()
@@ -299,6 +336,37 @@ func (cp *ControlPlane) enqueueColdOffloadJob(job coldOffloadJob) {
 	}
 	cp.coldPending[job.tenantID] = true
 	ch := cp.coldQueueCh
+	if delay > 0 {
+		if cp.coldTimers == nil {
+			cp.coldTimers = make(map[string]*time.Timer)
+		}
+		if prev, ok := cp.coldTimers[job.tenantID]; ok {
+			prev.Stop()
+		}
+		cp.coldTimers[job.tenantID] = time.AfterFunc(delay, func() {
+			cp.coldMu.Lock()
+			if !cp.coldQueueStarted || cp.coldQueueCh == nil {
+				delete(cp.coldTimers, job.tenantID)
+				delete(cp.coldPending, job.tenantID)
+				cp.coldMu.Unlock()
+				return
+			}
+			delete(cp.coldTimers, job.tenantID)
+			qCh := cp.coldQueueCh
+			cp.coldMu.Unlock()
+
+			select {
+			case qCh <- job:
+			default:
+				cp.coldMu.Lock()
+				delete(cp.coldPending, job.tenantID)
+				cp.coldMu.Unlock()
+				log.Printf("[cold-offload] delayed queue full, skipping enqueue for %s", job.tenantID)
+			}
+		})
+		cp.coldMu.Unlock()
+		return
+	}
 	cp.coldMu.Unlock()
 
 	select {

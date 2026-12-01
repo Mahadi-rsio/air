@@ -943,6 +943,16 @@ func (a *Agent) VerifyCombineStagingHeadroom(estimatedClusterBytes uint64) (free
 
 func (a *Agent) waitReady(sockDir string, port int, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
+	sockPath := filepath.Join(sockDir, fmt.Sprintf(".s.PGSQL.%d", port))
+	// Phase 1: Wait for postmaster to create the Unix domain socket file using a cheap stat syscall
+	// instead of repeatedly failing full pgx connection handshakes.
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(sockPath); err == nil {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	// Phase 2: Once the socket exists, verify PG17 accepts queries.
 	connStr := fmt.Sprintf("host=%s port=%d user=postgres dbname=postgres", sockDir, port)
 	for time.Now().Before(deadline) {
 		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
@@ -958,7 +968,7 @@ func (a *Agent) waitReady(sockDir string, port int, timeout time.Duration) error
 		} else {
 			cancel()
 		}
-		time.Sleep(15 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	return fmt.Errorf("timeout waiting for postgres on port %d", port)
 }

@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
-# Stage 1: Build standalone Go air-gateway binary
-FROM golang:1.26-bookworm AS builder
+# Stage 1: Build standalone static Go air-gateway binary
+FROM golang:1.26-alpine AS builder
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod \
@@ -12,15 +12,12 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out-air-gateway ./cmd/air-gateway
 
-# Stage 2: Minimal runtime image for air-gateway
-FROM debian:bookworm-slim
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --no-create-home --uid 10001 airgw \
+# Stage 2: Minimal Alpine runtime image for air-gateway (~25 MB)
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates \
+    && adduser -S -D -H -u 10001 airgw \
     && mkdir -p /var/lib/air-gateway/metering \
-    && chown -R airgw:airgw /var/lib/air-gateway
+    && chown -R airgw /var/lib/air-gateway
 
 COPY --from=builder /out-air-gateway /usr/local/bin/air-gateway
 

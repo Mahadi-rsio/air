@@ -1,11 +1,8 @@
 # syntax=docker/dockerfile:1.7
 
-# Stage 1: Build Go + Cgo (libsqlite3) air-read-engine binary
-FROM golang:1.26-bookworm AS builder
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc libc6-dev libsqlite3-dev pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+# Stage 1: Build Go + Cgo (libsqlite3) air-read-engine binary on Alpine (musl)
+FROM golang:1.26-alpine AS builder
+RUN apk add --no-cache gcc musl-dev sqlite-dev pkgconf
 
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -17,15 +14,12 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=1 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/air-read-engine ./cmd/air-read-engine
 
-# Stage 2: Minimal runtime image for air-read-engine
-FROM debian:bookworm-slim
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates libsqlite3-0 gosu \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --no-create-home --uid 10002 airread \
+# Stage 2: Minimal Alpine runtime image for air-read-engine (~32 MB)
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates sqlite-libs su-exec \
+    && adduser -S -D -H -u 10002 airread \
     && mkdir -p /var/lib/air-read-engine/cache \
-    && chown -R airread:airread /var/lib/air-read-engine
+    && chown -R airread /var/lib/air-read-engine
 
 COPY --from=builder /out/air-read-engine /usr/local/bin/air-read-engine
 COPY scripts/read-engine-entrypoint.sh /usr/local/bin/read-engine-entrypoint.sh
