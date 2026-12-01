@@ -306,6 +306,35 @@ func (a *Adapter) ReadPageInto(ctx context.Context, h *RelationHandle, snap *Rea
 	return nil
 }
 
+// ReadPagesInto reads up to nblocks contiguous 8192-byte pages starting at startBlock into dst
+// (len(dst) >= int(nblocks)*PGPageSize) using zero-alloc batch paths when supported by the backend.
+func (a *Adapter) ReadPagesInto(ctx context.Context, h *RelationHandle, snap *ReadSnapshot, startBlock, nblocks uint32, dst []byte) (uint32, error) {
+	if nblocks == 0 {
+		return 0, nil
+	}
+	if len(dst) < int(nblocks)*pageserver.PageSize {
+		return 0, fmt.Errorf("readadapter: batch dst buffer too small (%d < %d)", len(dst), int(nblocks)*pageserver.PageSize)
+	}
+	if err := a.validateAccess(h, snap); err != nil {
+		return 0, err
+	}
+	if intoBackend, ok := a.backend.(interface {
+		GetPageBatchInto(ctx context.Context, tenantID string, spcOID, dbOID, relNumber uint32, forkNum uint8, startBlock, nblocks uint32, lsn uint64, dst []byte) (uint32, error)
+	}); ok {
+		return intoBackend.GetPageBatchInto(ctx, h.Spec.TenantID, h.Spec.SpcOID, h.Spec.DbOID, h.Spec.RelNumber, h.Spec.ForkNum, startBlock, nblocks, snap.LSN, dst)
+	}
+	raw, got, err := a.backend.GetPageBatch(ctx, h.Spec.TenantID, h.Spec.SpcOID, h.Spec.DbOID, h.Spec.RelNumber, h.Spec.ForkNum, startBlock, nblocks, snap.LSN)
+	if err != nil {
+		return 0, err
+	}
+	copyLen := int(got) * pageserver.PageSize
+	if copyLen > len(raw) {
+		copyLen = len(raw)
+	}
+	copy(dst[:copyLen], raw[:copyLen])
+	return uint32(copyLen / pageserver.PageSize), nil
+}
+
 func (a *Adapter) ReadPage(ctx context.Context, h *RelationHandle, snap *ReadSnapshot, blockNum uint32) (*PageData, error) {
 	if err := a.validateAccess(h, snap); err != nil {
 		return nil, err

@@ -814,6 +814,131 @@ func (c *TieredCacheBackend) GetPageBatch(ctx context.Context, tenantID string, 
 	return out[:int(totalCount)*PGPageSize], totalCount, nil
 }
 
+// GetPageBatchInto reads up to nblocks contiguous pages into caller-owned dst
+// (len(dst) >= int(nblocks)*PGPageSize), avoiding per-batch slice allocations on L1 hits
+// and coalescing misses into a single L3 GetPageBatch call.
+func (c *TieredCacheBackend) GetPageBatchInto(ctx context.Context, tenantID string, spcOID, dbOID, relNumber uint32, forkNum uint8, startBlock, nblocks uint32, lsn uint64, dst []byte) (uint32, error) {
+	if nblocks == 0 {
+		return 0, nil
+	}
+	if len(dst) < int(nblocks)*PGPageSize {
+		return 0, fmt.Errorf("readadapter: batch dst buffer too small (%d < %d)", len(dst), int(nblocks)*PGPageSize)
+	}
+	if lsn == 0 || lsn == ^uint64(0) {
+		c.l3Fetches.Add(1)
+		raw, got, err := c.l3.GetPageBatch(ctx, tenantID, spcOID, dbOID, relNumber, forkNum, startBlock, nblocks, lsn)
+		if err != nil {
+			return 0, err
+		}
+		copyLen := int(got) * PGPageSize
+		if copyLen > len(raw) {
+			copyLen = len(raw)
+		}
+		copy(dst[:copyLen], raw[:copyLen])
+		return uint32(copyLen / PGPageSize), nil
+	}
+	gen := c.l3.GetTenantGeneration(tenantID)
+	syncedLSN, _, syncOK := c.ensureSynced(ctx, tenantID, gen, lsn)
+	if !syncOK {
+		syncedLSN = 0
+	}
+
+	var stackCached [32]bool
+	var cached []bool
+	if int(nblocks) <= len(stackCached) {
+		cached = stackCached[:nblocks]
+	} else {
+		cached = make([]bool, nblocks)
+	}
+
+	allHit := true
+	for i := uint32(0); i < nblocks; i++ {
+		ck := PageCacheKey{
+			TenantID:   tenantID,
+			Generation: gen,
+			SpcOID:     spcOID,
+			DbOID:      dbOID,
+			RelNumber:  relNumber,
+			ForkNum:    forkNum,
+			BlockNum:   startBlock + i,
+			LSN:        lsn,
+		}
+		off := int(i) * PGPageSize
+		if c.getL1Into(ck, dst[off:off+PGPageSize], syncedLSN) {
+			c.l1Hits.Add(1)
+			cached[i] = true
+			continue
+		}
+		c.l1Misses.Add(1)
+		if c.l2Dir != "" {
+			if pg, ok := c.getL2(ck, syncedLSN); ok {
+				c.l2Hits.Add(1)
+				c.putL1(ck, pg)
+				copy(dst[off:off+PGPageSize], pg)
+				cached[i] = true
+				continue
+			}
+			c.l2Misses.Add(1)
+		}
+		allHit = false
+	}
+
+	if allHit {
+		return nblocks, nil
+	}
+
+	firstMiss := int(nblocks)
+	lastMiss := -1
+	for i := 0; i < int(nblocks); i++ {
+		if !cached[i] {
+			if firstMiss == int(nblocks) {
+				firstMiss = i
+			}
+			lastMiss = i
+		}
+	}
+	fetchStart := startBlock + uint32(firstMiss)
+	fetchCount := uint32(lastMiss - firstMiss + 1)
+
+	c.l3Fetches.Add(1)
+	raw, gotCount, err := c.l3.GetPageBatch(ctx, tenantID, spcOID, dbOID, relNumber, forkNum, fetchStart, fetchCount, lsn)
+	if err != nil {
+		return 0, err
+	}
+	for j := uint32(0); j < gotCount; j++ {
+		i := uint32(firstMiss) + j
+		if cached[i] {
+			continue
+		}
+		srcOff := int(j) * PGPageSize
+		dstOff := int(i) * PGPageSize
+		if srcOff+PGPageSize > len(raw) {
+			break
+		}
+		pg := raw[srcOff : srcOff+PGPageSize]
+		copy(dst[dstOff:dstOff+PGPageSize], pg)
+		ck := PageCacheKey{
+			TenantID:   tenantID,
+			Generation: gen,
+			SpcOID:     spcOID,
+			DbOID:      dbOID,
+			RelNumber:  relNumber,
+			ForkNum:    forkNum,
+			BlockNum:   startBlock + i,
+			LSN:        lsn,
+		}
+		if c.l2Dir != "" {
+			c.putL2(ck, pg)
+		}
+		c.putL1(ck, pg)
+	}
+	totalCount := uint32(firstMiss) + gotCount
+	if totalCount > nblocks {
+		totalCount = nblocks
+	}
+	return totalCount, nil
+}
+
 // InvalidateTenant removes all L1 and L2 cached pages belonging to tenantID.
 func (c *TieredCacheBackend) InvalidateTenant(tenantID string) {
 	c.tenantInvalidations.Add(1)

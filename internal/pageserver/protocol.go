@@ -225,6 +225,43 @@ func decodeReqHeader(buf []byte) (ReqHeader, error) {
 	}, nil
 }
 
+func decodeReqHeaderCached(buf []byte, lastTenant *[TenantIDMaxLen]byte, lastLen *int, lastStr *string) (ReqHeader, error) {
+	if len(buf) != ReqHeaderSize {
+		return ReqHeader{}, ErrBadProtocol
+	}
+	magic := binary.LittleEndian.Uint32(buf[0:4])
+	ver := binary.LittleEndian.Uint16(buf[4:6])
+	if magic != ProtocolMagic || ver != ProtocolVersion {
+		return ReqHeader{}, fmt.Errorf("%w: magic=0x%x version=%d", ErrBadProtocol, magic, ver)
+	}
+	rawTenant := buf[8 : 8+TenantIDMaxLen]
+	if idx := bytes.IndexByte(rawTenant, 0); idx >= 0 {
+		rawTenant = rawTenant[:idx]
+	}
+	var tenantID string
+	if *lastLen == len(rawTenant) && bytes.Equal(rawTenant, lastTenant[:*lastLen]) {
+		tenantID = *lastStr
+	} else {
+		tenantID = string(rawTenant)
+		*lastLen = copy(lastTenant[:], rawTenant)
+		*lastStr = tenantID
+	}
+	return ReqHeader{
+		Magic:            magic,
+		Version:          ver,
+		Op:               binary.LittleEndian.Uint16(buf[6:8]),
+		TenantID:         tenantID,
+		SpcOID:           binary.LittleEndian.Uint32(buf[72:76]),
+		DbOID:            binary.LittleEndian.Uint32(buf[76:80]),
+		RelNumber:        binary.LittleEndian.Uint32(buf[80:84]),
+		ForkNum:          buf[84],
+		BlockNum:         binary.LittleEndian.Uint32(buf[88:92]),
+		NBlocks:          binary.LittleEndian.Uint32(buf[92:96]),
+		LSN:              binary.LittleEndian.Uint64(buf[96:104]),
+		NotModifiedSince: binary.LittleEndian.Uint64(buf[104:112]),
+	}, nil
+}
+
 func encodeRespHeader(dst []byte, h RespHeader) {
 	binary.LittleEndian.PutUint32(dst[0:4], ProtocolMagic)
 	binary.LittleEndian.PutUint16(dst[4:6], ProtocolVersion)
@@ -361,13 +398,17 @@ func (s *UnixServer) handleConn(ctx context.Context, conn net.Conn) {
 		_ = conn.Close()
 	}()
 	reqBuf := make([]byte, ReqHeaderSize)
-	respHdr := make([]byte, RespHeaderSize)
+	respBuf := make([]byte, RespHeaderSize+PageSize)
+	respHdr := respBuf[:RespHeaderSize]
+	var lastTenantBytes [TenantIDMaxLen]byte
+	lastTenantLen := -1
+	var lastTenantStr string
 
 	for {
 		if _, err := io.ReadFull(conn, reqBuf); err != nil {
 			return
 		}
-		req, err := decodeReqHeader(reqBuf)
+		req, err := decodeReqHeaderCached(reqBuf, &lastTenantBytes, &lastTenantLen, &lastTenantStr)
 		if err != nil {
 			encodeRespHeader(respHdr, RespHeader{Status: StatusError})
 			_, _ = conn.Write(respHdr)
@@ -538,7 +579,12 @@ func (s *UnixServer) handleConn(ctx context.Context, conn net.Conn) {
 			NBlocksOrVal: nblocksOrVal,
 			U64Val:       u64Val,
 		})
-		if len(payload) > 0 {
+		if len(payload) > 0 && len(payload) <= PageSize {
+			copy(respBuf[RespHeaderSize:], payload)
+			if _, err := conn.Write(respBuf[:RespHeaderSize+len(payload)]); err != nil {
+				return
+			}
+		} else if len(payload) > 0 {
 			bufs := net.Buffers{respHdr, payload}
 			if _, err := bufs.WriteTo(conn); err != nil {
 				return

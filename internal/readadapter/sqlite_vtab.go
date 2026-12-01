@@ -6,6 +6,21 @@ package readadapter
 #include <stdlib.h>
 #include <string.h>
 
+enum {
+	AIR_CELL_NULL    = 0,
+	AIR_CELL_INT64   = 1,
+	AIR_CELL_FLOAT64 = 2,
+	AIR_CELL_TEXT    = 3,
+	AIR_CELL_BLOB    = 4
+};
+
+typedef struct {
+	unsigned char kind;
+	int len;
+	sqlite3_int64 i64; // also stores arena offset for TEXT/BLOB
+	double f64;
+} air_c_cell;
+
 typedef struct {
 	sqlite3_vtab base;
 	unsigned long long go_id;
@@ -14,17 +29,63 @@ typedef struct {
 typedef struct {
 	sqlite3_vtab_cursor base;
 	unsigned long long go_id;
+	int eof;
+	int num_cols;
+	int batch_idx;
+	int batch_len;
+	sqlite3_int64 rowid;
+	air_c_cell *cells;
+	size_t cells_cap;
+	char *arena;
+	size_t arena_cap;
 } air_pg_cursor;
 
 extern int goAirPGConnect(sqlite3 *db, int argc, char **argv, unsigned long long *out_id, char **out_ddl);
 extern void goAirPGBestIndexCost(unsigned long long vtab_id, char *idx_str, double *out_cost, sqlite3_int64 *out_rows, int *out_order_consumed, int *out_idx_num);
 extern int goAirPGOpen(unsigned long long vtab_id, unsigned long long *out_cursor_id);
 extern int goAirPGClose(unsigned long long cursor_id);
-extern int goAirPGFilter(unsigned long long cursor_id, int idx_num, char *idx_str, int argc, sqlite3_value **argv);
-extern int goAirPGNext(unsigned long long cursor_id);
-extern int goAirPGEof(unsigned long long cursor_id);
-extern int goAirPGColumn(unsigned long long cursor_id, sqlite3_context *ctx, int col_idx);
-extern sqlite3_int64 goAirPGRowid(unsigned long long cursor_id);
+extern int goAirPGFilter(unsigned long long cursor_id, air_pg_cursor *c, int idx_num, char *idx_str, int argc, sqlite3_value **argv);
+extern int goAirPGNextBatch(unsigned long long cursor_id, air_pg_cursor *c);
+
+static int air_pg_cursor_prepare(air_pg_cursor *c, int num_rows, int num_cols, size_t arena_bytes) {
+	if (num_rows <= 0 || num_cols <= 0) {
+		c->eof = 1;
+		c->batch_idx = 0;
+		c->batch_len = 0;
+		c->num_cols = num_cols;
+		return SQLITE_OK;
+	}
+	size_t need_cells = (size_t)num_rows * (size_t)num_cols;
+	if (need_cells > c->cells_cap) {
+		size_t new_cap = c->cells_cap > 0 ? c->cells_cap * 2 : 64;
+		if (new_cap < need_cells) {
+			new_cap = need_cells;
+		}
+		air_c_cell *p = (air_c_cell *)realloc(c->cells, new_cap * sizeof(air_c_cell));
+		if (p == NULL) {
+			return SQLITE_NOMEM;
+		}
+		c->cells = p;
+		c->cells_cap = new_cap;
+	}
+	if (arena_bytes > c->arena_cap) {
+		size_t new_cap = c->arena_cap > 0 ? c->arena_cap * 2 : 4096;
+		if (new_cap < arena_bytes) {
+			new_cap = arena_bytes;
+		}
+		char *a = (char *)realloc(c->arena, new_cap);
+		if (a == NULL) {
+			return SQLITE_NOMEM;
+		}
+		c->arena = a;
+		c->arena_cap = new_cap;
+	}
+	c->eof = 0;
+	c->num_cols = num_cols;
+	c->batch_idx = 0;
+	c->batch_len = num_rows;
+	return SQLITE_OK;
+}
 
 static int air_pg_connect(
 	sqlite3 *db,
@@ -142,6 +203,7 @@ static int air_pg_open(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor) {
 	}
 	memset(c, 0, sizeof(air_pg_cursor));
 	c->go_id = cid;
+	c->eof = 1;
 	*ppCursor = &c->base;
 	return SQLITE_OK;
 }
@@ -149,6 +211,14 @@ static int air_pg_open(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor) {
 static int air_pg_close(sqlite3_vtab_cursor *pCur) {
 	air_pg_cursor *c = (air_pg_cursor *)pCur;
 	goAirPGClose(c->go_id);
+	if (c->cells != NULL) {
+		free(c->cells);
+		c->cells = NULL;
+	}
+	if (c->arena != NULL) {
+		free(c->arena);
+		c->arena = NULL;
+	}
 	sqlite3_free(c);
 	return SQLITE_OK;
 }
@@ -161,27 +231,69 @@ static int air_pg_filter(
 	sqlite3_value **argv
 ) {
 	air_pg_cursor *c = (air_pg_cursor *)pCur;
-	return goAirPGFilter(c->go_id, idxNum, (char *)idxStr, argc, argv);
+	c->eof = 1;
+	c->batch_idx = 0;
+	c->batch_len = 0;
+	c->rowid = 0;
+	return goAirPGFilter(c->go_id, c, idxNum, (char *)idxStr, argc, argv);
 }
 
 static int air_pg_next(sqlite3_vtab_cursor *pCur) {
 	air_pg_cursor *c = (air_pg_cursor *)pCur;
-	return goAirPGNext(c->go_id);
+	if (c->eof) {
+		return SQLITE_OK;
+	}
+	c->batch_idx++;
+	if (c->batch_idx < c->batch_len) {
+		c->rowid++;
+		return SQLITE_OK;
+	}
+	return goAirPGNextBatch(c->go_id, c);
 }
 
 static int air_pg_eof(sqlite3_vtab_cursor *pCur) {
 	air_pg_cursor *c = (air_pg_cursor *)pCur;
-	return goAirPGEof(c->go_id);
+	return c->eof;
 }
 
 static int air_pg_column(sqlite3_vtab_cursor *pCur, sqlite3_context *ctx, int i) {
 	air_pg_cursor *c = (air_pg_cursor *)pCur;
-	return goAirPGColumn(c->go_id, ctx, i);
+	if (c->eof || c->batch_idx >= c->batch_len || i < 0 || i >= c->num_cols) {
+		sqlite3_result_null(ctx);
+		return SQLITE_OK;
+	}
+	const air_c_cell *cell = &c->cells[(size_t)c->batch_idx * (size_t)c->num_cols + (size_t)i];
+	switch (cell->kind) {
+		case AIR_CELL_INT64:
+			sqlite3_result_int64(ctx, cell->i64);
+			break;
+		case AIR_CELL_FLOAT64:
+			sqlite3_result_double(ctx, cell->f64);
+			break;
+		case AIR_CELL_TEXT:
+			if (cell->len == 0) {
+				sqlite3_result_text(ctx, "", 0, SQLITE_STATIC);
+			} else {
+				sqlite3_result_text(ctx, c->arena + (size_t)cell->i64, cell->len, SQLITE_TRANSIENT);
+			}
+			break;
+		case AIR_CELL_BLOB:
+			if (cell->len == 0) {
+				sqlite3_result_blob(ctx, "", 0, SQLITE_STATIC);
+			} else {
+				sqlite3_result_blob(ctx, c->arena + (size_t)cell->i64, cell->len, SQLITE_TRANSIENT);
+			}
+			break;
+		default:
+			sqlite3_result_null(ctx);
+			break;
+	}
+	return SQLITE_OK;
 }
 
 static int air_pg_rowid(sqlite3_vtab_cursor *pCur, sqlite3_int64 *pRowid) {
 	air_pg_cursor *c = (air_pg_cursor *)pCur;
-	*pRowid = goAirPGRowid(c->go_id);
+	*pRowid = c->rowid;
 	return SQLITE_OK;
 }
 
@@ -214,14 +326,6 @@ static sqlite3_module air_pg_module = {
 
 static int air_register_pg_vtab_module(sqlite3 *db) {
 	return sqlite3_create_module_v2(db, "air_pg", &air_pg_module, NULL, NULL);
-}
-
-static void air_result_text_copy(sqlite3_context *ctx, const char *s, int n) {
-	sqlite3_result_text(ctx, s, n, SQLITE_TRANSIENT);
-}
-
-static void air_result_blob_copy(sqlite3_context *ctx, const void *p, int n) {
-	sqlite3_result_blob(ctx, p, n, SQLITE_TRANSIENT);
 }
 
 extern int goPGNumericCmp(void *arg, int lenA, void *a, int lenB, void *b);
@@ -326,6 +430,9 @@ type pgVTabCursor struct {
 	startPages    uint64
 	startTime     time.Time
 	parallelIter  *parallelScanIter
+	pageBatchPtr  *[]byte
+	prefetchStart uint32
+	prefetchCount uint32
 }
 
 type queryExecContext struct {
@@ -352,6 +459,13 @@ var (
 	vtabTuplesDecoded atomic.Uint64
 	vtabColsDecoded   atomic.Uint64
 	vtabRowsMatched   atomic.Uint64
+
+	seqPageBatchPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 16*PGPageSize)
+			return &b
+		},
+	}
 )
 
 // VTabStats returns cumulative virtual table scan, decode, and match counters.
@@ -740,6 +854,12 @@ func (cur *pgVTabCursor) resetResources() {
 	clear(cur.rowBuf)
 	cur.numRows = 0
 	cur.pageRowIdx = 0
+	cur.prefetchStart = 0
+	cur.prefetchCount = 0
+	if cur.pageBatchPtr != nil {
+		seqPageBatchPool.Put(cur.pageBatchPtr)
+		cur.pageBatchPtr = nil
+	}
 }
 
 //export goAirPGClose
@@ -1024,7 +1144,11 @@ func (cur *pgVTabCursor) loadNextBatch(ctx context.Context) error {
 		return nil
 	}
 
-	var pageBuf [PGPageSize]byte
+	const (
+		seqPrefetchBlocks = uint32(16)
+		targetBatchRows   = 256
+	)
+	var singlePageBuf [PGPageSize]byte
 	for cur.nextBlock < cur.nblocks {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1032,10 +1156,37 @@ func (cur *pgVTabCursor) loadNextBatch(ctx context.Context) error {
 		blk := cur.nextBlock
 		cur.nextBlock++
 
-		if err := cur.spec.Adapter.ReadPageInto(ctx, cur.rel, cur.snap, blk, pageBuf[:]); err != nil {
-			return err
+		var pageData []byte
+		if cur.nblocks > 1 {
+			if cur.pageBatchPtr == nil {
+				cur.pageBatchPtr = seqPageBatchPool.Get().(*[]byte)
+			}
+			batchBuf := *cur.pageBatchPtr
+			if blk < cur.prefetchStart || blk >= cur.prefetchStart+cur.prefetchCount {
+				want := cur.nblocks - blk
+				if want > seqPrefetchBlocks {
+					want = seqPrefetchBlocks
+				}
+				needBytes := int(want) * PGPageSize
+				got, err := cur.spec.Adapter.ReadPagesInto(ctx, cur.rel, cur.snap, blk, want, batchBuf[:needBytes])
+				if err != nil {
+					return err
+				}
+				if got == 0 {
+					cur.eof = true
+					return nil
+				}
+				cur.prefetchStart = blk
+				cur.prefetchCount = got
+			}
+			off := int(blk-cur.prefetchStart) * PGPageSize
+			pageData = batchBuf[off : off+PGPageSize]
+		} else {
+			if err := cur.spec.Adapter.ReadPageInto(ctx, cur.rel, cur.snap, blk, singlePageBuf[:]); err != nil {
+				return err
+			}
+			pageData = singlePageBuf[:]
 		}
-		pageData := pageBuf[:]
 		vtabPagesRead.Add(1)
 		if IsZeroPage(pageData) {
 			continue
@@ -1059,43 +1210,48 @@ func (cur *pgVTabCursor) loadNextBatch(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-				vis, err := IsVisibleWithCLOG(ctx, thdr, cur.snap, cur.spec.CLOG)
-				if err != nil {
+			vis, err := IsVisibleWithCLOG(ctx, thdr, cur.snap, cur.spec.CLOG)
+			if err != nil {
+				return err
+			}
+			if !vis {
+				continue
+			}
+			vtabTuplesDecoded.Add(1)
+			vtabColsDecoded.Add(decodedColsPerTuple)
+			if len(filterCols) > 0 {
+				if err := DecodeHeapColumnsWithTOASTAndMissingInto(tup, thdr, cur.spec.AllCols, filterCols, cur.rowBuf, false, cur.toastFn, cur.spec.MissingCols); err != nil {
 					return err
 				}
-				if !vis {
-					continue
-				}
-				vtabTuplesDecoded.Add(1)
-				vtabColsDecoded.Add(decodedColsPerTuple)
-				if len(filterCols) > 0 {
-					if err := DecodeHeapColumnsWithTOASTAndMissingInto(tup, thdr, cur.spec.AllCols, filterCols, cur.rowBuf, false, cur.toastFn, cur.spec.MissingCols); err != nil {
-						return err
-					}
-					if err := resolveEnumCols(cur.spec.EnumCols, cur.rowBuf); err != nil {
-						return err
-					}
-					if !cur.matchesFilters(cur.rowBuf) {
-						continue
-					}
-				}
-				if err := cur.decodeHeapTupleColumns(ctx, tup, thdr, cur.rowBuf); err != nil {
+				if err := resolveEnumCols(cur.spec.EnumCols, cur.rowBuf); err != nil {
 					return err
 				}
-				if len(filterCols) == 0 && !cur.matchesFilters(cur.rowBuf) {
+				if !cur.matchesFilters(cur.rowBuf) {
 					continue
 				}
-				for j := range cur.rowBuf {
-					cur.rowBuf[j].Materialize()
-				}
-				vtabRowsMatched.Add(1)
-				cur.actualRows++
-				cur.rows = append(cur.rows, cur.rowBuf...)
-				cur.numRows++
+			}
+			if err := cur.decodeHeapTupleColumns(ctx, tup, thdr, cur.rowBuf); err != nil {
+				return err
+			}
+			if len(filterCols) == 0 && !cur.matchesFilters(cur.rowBuf) {
+				continue
+			}
+			for j := range cur.rowBuf {
+				cur.rowBuf[j].Materialize()
+			}
+			vtabRowsMatched.Add(1)
+			cur.actualRows++
+			cur.rows = append(cur.rows, cur.rowBuf...)
+			cur.numRows++
 		}
-		if cur.numRows > 0 {
+		// Flush once we have accumulated a solid batch, or if we reached the end of the current prefetch window
+		// (so LIMIT queries don't trigger unnecessary extra page fetches).
+		if cur.numRows >= targetBatchRows || (cur.numRows > 0 && cur.nextBlock >= cur.prefetchStart+cur.prefetchCount) {
 			return nil
 		}
+	}
+	if cur.numRows > 0 {
+		return nil
 	}
 	cur.eof = true
 	return nil
@@ -1183,8 +1339,113 @@ func (cur *pgVTabCursor) parseFilterPlan(idxStr string, argc int, argv **C.sqlit
 	}
 }
 
+func fillCursorCBatch(c *C.air_pg_cursor, cur *pgVTabCursor) C.int {
+	if c == nil {
+		return C.SQLITE_ERROR
+	}
+	if cur.eof || cur.numRows <= 0 {
+		c.eof = 1
+		c.batch_idx = 0
+		c.batch_len = 0
+		return C.SQLITE_OK
+	}
+	visIdx := cur.spec.VisibleIdx
+	numCols := len(visIdx)
+	numRows := cur.numRows
+	stride := cur.rowStride
+	needed := cur.neededCols
+
+	// Pass 1: compute total C arena size for string/blob cells in this batch.
+	var arenaBytes int
+	for r := 0; r < numRows; r++ {
+		rowBase := r * stride
+		for _, allIdx := range visIdx {
+			if needed != nil && !needed[allIdx] {
+				continue
+			}
+			val := &cur.rows[rowBase+allIdx]
+			switch val.Kind {
+			case ValByte:
+				arenaBytes++
+			case ValString:
+				arenaBytes += len(val.Str)
+			case ValBytes:
+				arenaBytes += len(val.Raw)
+			}
+		}
+	}
+
+	if rc := C.air_pg_cursor_prepare(c, C.int(numRows), C.int(numCols), C.size_t(arenaBytes)); rc != C.SQLITE_OK {
+		return rc
+	}
+
+	cells := unsafe.Slice(c.cells, numRows*numCols)
+	var arena []byte
+	if arenaBytes > 0 {
+		arena = unsafe.Slice((*byte)(unsafe.Pointer(c.arena)), arenaBytes)
+	}
+
+	// Pass 2: populate flat C cell array + contiguous arena (zero CGo calls).
+	arenaOff := 0
+	for r := 0; r < numRows; r++ {
+		rowBase := r * stride
+		cellBase := r * numCols
+		for colI, allIdx := range visIdx {
+			cell := &cells[cellBase+colI]
+			if needed != nil && !needed[allIdx] {
+				cell.kind = C.AIR_CELL_NULL
+				continue
+			}
+			val := &cur.rows[rowBase+allIdx]
+			switch val.Kind {
+			case ValNull:
+				cell.kind = C.AIR_CELL_NULL
+			case ValBool, ValInt64:
+				cell.kind = C.AIR_CELL_INT64
+				cell.i64 = C.sqlite3_int64(val.I64)
+			case ValFloat64:
+				cell.kind = C.AIR_CELL_FLOAT64
+				cell.f64 = C.double(val.F64)
+			case ValByte:
+				cell.kind = C.AIR_CELL_TEXT
+				cell.len = 1
+				cell.i64 = C.sqlite3_int64(arenaOff)
+				arena[arenaOff] = byte(val.I64)
+				arenaOff++
+			case ValString:
+				cell.kind = C.AIR_CELL_TEXT
+				n := len(val.Str)
+				cell.len = C.int(n)
+				if n > 0 {
+					cell.i64 = C.sqlite3_int64(arenaOff)
+					copy(arena[arenaOff:arenaOff+n], val.Str)
+					arenaOff += n
+				} else {
+					cell.i64 = 0
+				}
+			case ValBytes:
+				cell.kind = C.AIR_CELL_BLOB
+				n := len(val.Raw)
+				cell.len = C.int(n)
+				if n > 0 {
+					cell.i64 = C.sqlite3_int64(arenaOff)
+					copy(arena[arenaOff:arenaOff+n], val.Raw)
+					arenaOff += n
+				} else {
+					cell.i64 = 0
+				}
+			default:
+				cell.kind = C.AIR_CELL_NULL
+			}
+		}
+	}
+
+	c.rowid = C.sqlite3_int64(cur.rowid)
+	return C.SQLITE_OK
+}
+
 //export goAirPGFilter
-func goAirPGFilter(cursorID C.ulonglong, idxNum C.int, idxStr *C.char, argc C.int, argv **C.sqlite3_value) C.int {
+func goAirPGFilter(cursorID C.ulonglong, c *C.air_pg_cursor, idxNum C.int, idxStr *C.char, argc C.int, argv **C.sqlite3_value) C.int {
 	cursorMu.RLock()
 	cur, ok := cursorMap[uint64(cursorID)]
 	cursorMu.RUnlock()
@@ -1265,7 +1526,7 @@ func goAirPGFilter(cursorID C.ulonglong, idxNum C.int, idxStr *C.char, argc C.in
 	}
 	if !meta.Exists || meta.NBlocks == 0 {
 		cur.eof = true
-		return C.SQLITE_OK
+		return fillCursorCBatch(c, cur)
 	}
 	cur.nblocks = meta.NBlocks
 
@@ -1288,7 +1549,7 @@ func goAirPGFilter(cursorID C.ulonglong, idxNum C.int, idxStr *C.char, argc C.in
 			if !cur.eof {
 				cur.rowid = 1
 			}
-			return C.SQLITE_OK
+			return fillCursorCBatch(c, cur)
 		}
 		// If the index relation was missing/corrupt/in-transition (e.g. REINDEX), fall back safely to sequential heap scan!
 	}
@@ -1329,11 +1590,11 @@ func goAirPGFilter(cursorID C.ulonglong, idxNum C.int, idxStr *C.char, argc C.in
 	if !cur.eof {
 		cur.rowid = 1
 	}
-	return C.SQLITE_OK
+	return fillCursorCBatch(c, cur)
 }
 
-//export goAirPGNext
-func goAirPGNext(cursorID C.ulonglong) C.int {
+//export goAirPGNextBatch
+func goAirPGNextBatch(cursorID C.ulonglong, c *C.air_pg_cursor) C.int {
 	cursorMu.RLock()
 	cur, ok := cursorMap[uint64(cursorID)]
 	cursorMu.RUnlock()
@@ -1341,12 +1602,7 @@ func goAirPGNext(cursorID C.ulonglong) C.int {
 		return C.SQLITE_ERROR
 	}
 	if cur.eof {
-		return C.SQLITE_OK
-	}
-
-	cur.pageRowIdx++
-	if cur.pageRowIdx < cur.numRows {
-		cur.rowid++
+		c.eof = 1
 		return C.SQLITE_OK
 	}
 
@@ -1357,77 +1613,11 @@ func goAirPGNext(cursorID C.ulonglong) C.int {
 	if err := cur.loadNextBatch(ctx); err != nil {
 		cur.resetResources()
 		cur.eof = true
+		c.eof = 1
 		return C.SQLITE_ERROR
 	}
 	if !cur.eof {
-		cur.rowid++
+		cur.rowid = int64(c.rowid) + 1
 	}
-	return C.SQLITE_OK
-}
-
-//export goAirPGEof
-func goAirPGEof(cursorID C.ulonglong) C.int {
-	cursorMu.RLock()
-	cur, ok := cursorMap[uint64(cursorID)]
-	cursorMu.RUnlock()
-	if !ok || cur == nil || cur.eof {
-		return 1
-	}
-	return 0
-}
-
-var emptyCByte byte
-
-//export goAirPGColumn
-func goAirPGColumn(cursorID C.ulonglong, ctx *C.sqlite3_context, colIdx C.int) C.int {
-	cursorMu.RLock()
-	cur, ok := cursorMap[uint64(cursorID)]
-	cursorMu.RUnlock()
-	if !ok || cur == nil || cur.eof || cur.pageRowIdx >= cur.numRows {
-		C.sqlite3_result_null(ctx)
-		return C.SQLITE_OK
-	}
-	idx := int(colIdx)
-	if idx < 0 || idx >= len(cur.spec.VisibleIdx) {
-		C.sqlite3_result_null(ctx)
-		return C.SQLITE_OK
-	}
-	val := &cur.rows[cur.pageRowIdx*cur.rowStride+cur.spec.VisibleIdx[idx]]
-	switch val.Kind {
-	case ValNull:
-		C.sqlite3_result_null(ctx)
-	case ValBool, ValInt64:
-		C.sqlite3_result_int64(ctx, C.sqlite3_int64(val.I64))
-	case ValFloat64:
-		C.sqlite3_result_double(ctx, C.double(val.F64))
-	case ValByte:
-		b := byte(val.I64)
-		C.air_result_text_copy(ctx, (*C.char)(unsafe.Pointer(&b)), 1)
-	case ValString:
-		if len(val.Str) == 0 {
-			C.air_result_text_copy(ctx, (*C.char)(unsafe.Pointer(&emptyCByte)), 0)
-		} else {
-			C.air_result_text_copy(ctx, (*C.char)(unsafe.Pointer(unsafe.StringData(val.Str))), C.int(len(val.Str)))
-		}
-	case ValBytes:
-		if len(val.Raw) == 0 {
-			C.air_result_blob_copy(ctx, unsafe.Pointer(&emptyCByte), 0)
-		} else {
-			C.air_result_blob_copy(ctx, unsafe.Pointer(&val.Raw[0]), C.int(len(val.Raw)))
-		}
-	default:
-		C.sqlite3_result_null(ctx)
-	}
-	return C.SQLITE_OK
-}
-
-//export goAirPGRowid
-func goAirPGRowid(cursorID C.ulonglong) C.sqlite3_int64 {
-	cursorMu.RLock()
-	cur, ok := cursorMap[uint64(cursorID)]
-	cursorMu.RUnlock()
-	if !ok || cur == nil {
-		return 0
-	}
-	return C.sqlite3_int64(cur.rowid)
+	return fillCursorCBatch(c, cur)
 }

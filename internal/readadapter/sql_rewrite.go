@@ -21,16 +21,20 @@ type rwTok struct {
 	upper string
 }
 
+func isASCIISpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'
+}
+
 func tokenizeSQLForRewrite(sql string) []rwTok {
-	var toks []rwTok
 	n := len(sql)
+	toks := make([]rwTok, 0, n/4+8)
 	i := 0
 	for i < n {
 		c := sql[i]
-		if unicode.IsSpace(rune(c)) {
+		if isASCIISpace(c) || (c >= 0x80 && unicode.IsSpace(rune(c))) {
 			start := i
 			i++
-			for i < n && unicode.IsSpace(rune(sql[i])) {
+			for i < n && (isASCIISpace(sql[i]) || (sql[i] >= 0x80 && unicode.IsSpace(rune(sql[i])))) {
 				i++
 			}
 			toks = append(toks, rwTok{kind: rwSpace, raw: sql[start:i]})

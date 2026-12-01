@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"strings"
+	"sync"
 	"sync/atomic"
 	"unicode"
 )
@@ -401,6 +402,70 @@ func isSystemCatalogToken(w string) bool {
 	return false
 }
 
+const (
+	routeCacheShards      = 16
+	routeCacheShardMax    = 256
+	routeCacheMaxSQLLen   = 4096
+)
+
+type cachedRouteResult struct {
+	decision RouteDecision
+	hint     QueryPlanHint
+}
+
+type routeCacheShard struct {
+	mu      sync.RWMutex
+	entries map[string]cachedRouteResult
+}
+
+type shardedRouteCache struct {
+	shards [routeCacheShards]routeCacheShard
+}
+
+var defaultRouteCache = newShardedRouteCache()
+
+func newShardedRouteCache() *shardedRouteCache {
+	c := &shardedRouteCache{}
+	for i := range c.shards {
+		c.shards[i].entries = make(map[string]cachedRouteResult, 64)
+	}
+	return c
+}
+
+func fnv1aString(s string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	return h
+}
+
+func (c *shardedRouteCache) get(sql string) (RouteDecision, QueryPlanHint, bool) {
+	sh := &c.shards[fnv1aString(sql)&(routeCacheShards-1)]
+	sh.mu.RLock()
+	ent, ok := sh.entries[sql]
+	sh.mu.RUnlock()
+	if !ok {
+		return RouteDecision{}, QueryPlanHint{}, false
+	}
+	return ent.decision, ent.hint, true
+}
+
+func (c *shardedRouteCache) put(sql string, d RouteDecision, h QueryPlanHint) {
+	sh := &c.shards[fnv1aString(sql)&(routeCacheShards-1)]
+	sh.mu.Lock()
+	if len(sh.entries) >= routeCacheShardMax {
+		clear(sh.entries)
+	}
+	sh.entries[sql] = cachedRouteResult{decision: d, hint: h}
+	sh.mu.Unlock()
+}
+
 // ClassifySQLWithHint classifies a SQL string using the AST parser and CapabilityRegistry
 // and returns lightweight query-shape hints.
 func ClassifySQLWithHint(sql string) (RouteDecision, QueryPlanHint) {
@@ -412,6 +477,12 @@ func ClassifySQLWithRegistry(sql string, reg *CapabilityRegistry) (RouteDecision
 	if reg == nil {
 		reg = DefaultCapabilityRegistry()
 	}
+	useCache := reg == defaultCapabilityRegistry && len(sql) > 0 && len(sql) <= routeCacheMaxSQLLen
+	if useCache {
+		if d, h, ok := defaultRouteCache.get(sql); ok {
+			return d, h
+		}
+	}
 	script := ParseSQLAST(sql)
 	overall := RouteDecision{RouteTargetReadEngine, RouteReasonReadOnlySelect}
 	var overallHint QueryPlanHint
@@ -421,10 +492,16 @@ func ClassifySQLWithRegistry(sql string, reg *CapabilityRegistry) (RouteDecision
 		}
 		d, h := classifySingleAST(stmt, reg)
 		if d.Target == RouteTargetWriteEngine {
+			if useCache {
+				defaultRouteCache.put(sql, d, h)
+			}
 			return d, h
 		}
 		overall = d
 		overallHint = h
+	}
+	if useCache {
+		defaultRouteCache.put(sql, overall, overallHint)
 	}
 	return overall, overallHint
 }
