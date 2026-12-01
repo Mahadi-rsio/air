@@ -139,6 +139,8 @@ Published automatically on `v*` tags and manual workflow dispatches by [.github/
 - Uses `ghcr.io/mahadi-rsio/air` (published on `v*` tags by [.github/workflows/ghcr-publish.yml](file:///workspaces/air/.github/workflows/ghcr-publish.yml)) with a persistent `air_data` volume mounted at `/var/lib/air`.
 - Set `AIR_PAGESERVER_ENABLED = "true"` in `[env]` (along with `AIR_R2_*` credentials in Fly secrets) to enable the in-process Pageserver and CAU layer uploads to R2.
 
+The optional [Fly.io gateway autoscaler](docs/gateway-autoscaling-runbook.md) adds capacity under sustained connection pressure and drains burst Machines when load subsides. Its deployment starts in decision-only mode.
+
 ### Gateway Admin HTTP API (`:8081`)
 
 `air-gateway` is the single Admin HTTP API entrypoint and proxies control-plane operations to `air-server`, `air-pageserver`, and `air-read-engine` over gRPC. All `/v1/*` endpoints require `Authorization: Bearer <internal_token>` (or `X-Air-Internal-Token: <internal_token>`):

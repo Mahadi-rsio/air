@@ -57,19 +57,19 @@ type FileConfig struct {
 
 // MachineConfig mirrors the config object of a Fly Machine.
 type MachineConfig struct {
-	Image                   string            `json:"image"`
-	Env                     map[string]string `json:"env,omitempty"`
-	Guest                   GuestConfig       `json:"guest"`
-	Mounts                  []MountConfig     `json:"mounts,omitempty"`
-	Services                []ServiceConfig   `json:"services,omitempty"`
-	Files                   []FileConfig      `json:"files,omitempty"`
-	Metadata                map[string]string `json:"metadata,omitempty"`
-	SkipServiceRegistration bool              `json:"skip_service_registration"`
+	Image    string            `json:"image"`
+	Env      map[string]string `json:"env,omitempty"`
+	Guest    GuestConfig       `json:"guest"`
+	Mounts   []MountConfig     `json:"mounts,omitempty"`
+	Services []ServiceConfig   `json:"services,omitempty"`
+	Files    []FileConfig      `json:"files,omitempty"`
+	Metadata map[string]string `json:"metadata,omitempty"`
 }
 
 // Machine represents a Fly Machine returned by the Fly Machines API.
 type Machine struct {
 	ID        string        `json:"id"`
+	Cordoned  bool          `json:"cordoned"`
 	Region    string        `json:"region"`
 	State     string        `json:"state"`
 	PrivateIP string        `json:"private_ip"`
@@ -96,14 +96,10 @@ type CreateVolumeRequest struct {
 
 // CreateMachineRequest is the payload for POST /apps/{app}/machines.
 type CreateMachineRequest struct {
-	Region     string        `json:"region"`
-	SkipLaunch bool          `json:"skip_launch"`
-	Config     MachineConfig `json:"config"`
-}
-
-// UpdateMachineRequest is the payload for POST /apps/{app}/machines/{id}.
-type UpdateMachineRequest struct {
-	Config MachineConfig `json:"config"`
+	SkipServiceRegistration bool          `json:"skip_service_registration"`
+	Region                  string        `json:"region"`
+	SkipLaunch              bool          `json:"skip_launch"`
+	Config                  MachineConfig `json:"config"`
 }
 
 // FlyClient abstracts Fly Machines and Volumes API calls.
@@ -111,7 +107,7 @@ type FlyClient interface {
 	ListMachines(ctx context.Context) ([]Machine, error)
 	GetMachine(ctx context.Context, id string) (*Machine, error)
 	CreateMachine(ctx context.Context, req CreateMachineRequest) (*Machine, error)
-	UpdateMachine(ctx context.Context, id string, cfg MachineConfig) (*Machine, error)
+	SetMachineCordoned(ctx context.Context, id string, cordoned bool) error
 	StopMachine(ctx context.Context, id string) error
 	DeleteMachine(ctx context.Context, id string) error
 	ListVolumes(ctx context.Context) ([]Volume, error)
@@ -207,12 +203,12 @@ func (c *HTTPFlyClient) CreateMachine(ctx context.Context, req CreateMachineRequ
 	return &m, nil
 }
 
-func (c *HTTPFlyClient) UpdateMachine(ctx context.Context, id string, cfg MachineConfig) (*Machine, error) {
-	var m Machine
-	if err := c.do(ctx, http.MethodPost, "/machines/"+url.PathEscape(id), UpdateMachineRequest{Config: cfg}, &m); err != nil {
-		return nil, err
+func (c *HTTPFlyClient) SetMachineCordoned(ctx context.Context, id string, cordoned bool) error {
+	action := "uncordon"
+	if cordoned {
+		action = "cordon"
 	}
-	return &m, nil
+	return c.do(ctx, http.MethodPost, "/machines/"+url.PathEscape(id)+"/"+action, nil, nil)
 }
 
 func (c *HTTPFlyClient) StopMachine(ctx context.Context, id string) error {

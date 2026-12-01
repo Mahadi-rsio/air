@@ -54,6 +54,10 @@ Explore the internal design and mechanics of the AIR platform:
 
 ## 🛠️ Development & Operational Reports
 
+### Operations
+
+- [Gateway Autoscaling Runbook](gateway-autoscaling-runbook.md) covers Fly Machine lifecycle, retained metering volumes, and staging verification.
+
 ### Development Resources (`docs/development/`)
 - **[Developer Guide](development/DEVELOPMENT.md)**: Compiling binaries, setting up the CGo environment, running test suites, and debugging.
 - **[Known Issues & Limitations](development/known-issues.md)**: Tracked limitations, edge cases, and known workarounds.

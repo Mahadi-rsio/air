@@ -13,6 +13,9 @@ import (
 
 func main() {
 	cfg := autoscaler.LoadConfig()
+	if err := cfg.Validate(); err != nil {
+		log.Fatalf("[air-autoscaler] invalid configuration: %v", err)
+	}
 
 	store, err := autoscaler.NewStore(cfg.StateDir)
 	if err != nil {
@@ -71,6 +74,7 @@ func main() {
 		}
 	}
 
+	runTick()
 	for {
 		select {
 		case <-ctx.Done():

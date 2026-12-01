@@ -5,10 +5,17 @@
 - **Baseline capacity**: One small baseline `air-pg-gateway` Fly Machine (`min_machines_running = 1`, `auto_stop_machines = "off"`, `auto_start_machines = false`), explicitly identified by `BASELINE_MACHINE_ID`, remains protected from autoscaler retirement.
 - **Native Go controller (`cmd/air-autoscaler`)**: A single controller Machine (`air-pg-autoscaler`, configured in [`deploy/fly/fly.autoscaler.toml`](../deploy/fly/fly.autoscaler.toml)) runs in the same Fly 6PN private network and region (`sin`) as `air-pg-gateway` with no public IP (`--ha=false --no-public-ips`) and a dedicated Fly Volume (`air_autoscaler_data` mounted at `/var/lib/air-autoscaler`) for atomic operation intent and progress persistence.
 - **Direct 6PN metrics & TLS verification**: On each tick, the controller reads active connection counts and configured `max_client_conns` limits directly from each gateway Machine's private HTTP API (`http://[<private_ip>]:8082/internal/v1/metrics`), pausing scaling decisions if required metrics are missing. Before admitting a burst Machine, it verifies `/readyz` subsystem checks, `/internal/v1/metering/status`, and a direct PostgreSQL `SSLRequest` + TLS handshake over 6PN (`[<private_ip>]:5432`) with full certificate and hostname validation (`AIR_GATEWAY_TLS_SERVER_NAME`).
-- **Burst capacity (`auto-add`)**: Under sustained load, the controller persists `intent`, provisions or reuses a dedicated encrypted Fly Volume, creates one larger burst Machine with `AIR_GATEWAY_CORDONED=true` and `skip_service_registration = true`, verifies readiness + metering + PostgreSQL TLS, and only then uncordons and enables Fly Proxy service registration.
+- **Burst capacity (`auto-add`)**: Under sustained load, the controller persists `intent`, provisions or reuses a dedicated encrypted Fly Volume, creates one larger burst Machine with the top-level Fly create field `skip_service_registration=true`, verifies readiness + metering + PostgreSQL TLS, and only then admits the Machine through Fly Proxy using its uncordon endpoint.
 - **Scale-in (`auto-remove`, gated separately)**: Disabled by default (`AUTO_REMOVE_ENABLED = "false"`). When enabled, the controller verifies baseline health, selects only a burst Machine (never `BASELINE_MACHINE_ID`) after sustained low load, cordons it (rejecting new PostgreSQL sessions with `57P03` while existing sessions and `CancelRequest` continue to work), calls `/internal/v1/drain` with an operation-bound `op_id` to drain sessions and flush the metering spool, stops and confirms `stopped` before deleting only that Machine, and **retains the detached Fly Volume** for recovery/audit.
 
 ---
+
+### Operating limits
+
+- One baseline keeps idle compute costs low and leaves a single point of failure. Use an additional always-on replica if the availability target requires it. Keep Fly Proxy autostop and autostart disabled for the managed fleet so the controller owns scaling.
+- The policy responds to connection pressure. It uses the highest per-Machine utilization for scale-out so uneven Proxy routing does not hide a saturated gateway. CPU-heavy queries over a few connections can still overload a gateway, so measure CPU and query latency separately during staging.
+- New Machine startup and readiness checks take time. Keep sufficient connection headroom to cover startup and tune the sustained-high window based on measured latency. Scale-in checks the capacity that would remain and uses a longer cooldown to limit flapping.
+- Failed readiness keeps the burst out of the Proxy and retries on the same Machine. An ambiguous create without matching inventory blocks further creation to prevent duplicate spend. Use `/status` and the Fly inventory to investigate either condition. Retained volumes still incur storage charges and can be reused on later bursts.
 
 ## 2. Metering Durability Boundary
 
@@ -97,7 +104,7 @@ Do **not** enable all gates at once. Verify each gate sequentially:
      AIR_INTERNAL_TOKEN="$AIR_INTERNAL_TOKEN" \
      BASELINE_MACHINE_ID="$BASELINE_MACHINE_ID"
    ```
-3. Deploy `air-pg-autoscaler` in `decision_only` mode (`AUTOSCALER_MODE="decision_only"`, `AUTO_ADD_ENABLED="true"`, `AUTO_REMOVE_ENABLED="false"`):
+3. Set `AUTOSCALER_TARGET_APP` and `AUTOSCALER_TARGET_REGION` to the gateway app and region. Deploy `air-pg-autoscaler` in `decision_only` mode (`AUTOSCALER_MODE="decision_only"`, `AUTO_ADD_ENABLED="true"`, `AUTO_REMOVE_ENABLED="false"`):
    ```bash
    fly deploy . \
      -c deploy/fly/fly.autoscaler.toml \
@@ -114,13 +121,16 @@ Do **not** enable all gates at once. Verify each gate sequentially:
    fly secrets set --app air-pg-autoscaler AUTOSCALER_MODE="enforce"
    ```
 2. Trigger sustained load and verify `air-pg-autoscaler` `/status` and logs show:
-   - Volume created/reused and burst Machine created with `skip_service_registration=true` and `AIR_GATEWAY_CORDONED=true`.
-   - `/readyz`, `/internal/v1/metering/status`, and direct 6PN PostgreSQL TLS verification (`SSLRequest` + cert/hostname check) pass before uncordon and `skip_service_registration=false`.
+   - Volume created/reused and burst Machine created with top-level `skip_service_registration=true`.
+   - `/readyz`, `/internal/v1/metering/status`, and direct 6PN PostgreSQL TLS verification (`SSLRequest` + cert/hostname check) pass before the Fly Proxy uncordon call.
 3. **Verify mixed VM routing on Fly Proxy**: Under load with both the small baseline Machine and larger burst Machine uncordoned, inspect per-Machine connection counts and CPU load. Fly Proxy does **not** guarantee CPU-proportional connection distribution; tune `HIGH_CONN_UTIL_PCT` / `MIN_SPARE_CONNS` / `MAX_AGGREGATE_BACKENDS` based on observed distribution before enabling scale-in.
 
 ### Gate 4: Separate Staging Check & Production Scale-In (`auto-remove`)
 1. **Separate staging check required**: Before enabling `AUTO_REMOVE_ENABLED="true"` in production, run a dedicated staging check on a staging `air-pg-gateway` + `air-pg-autoscaler` pair with `AUTO_REMOVE_ENABLED="true"`:
-   - Trigger a scale-out -> sustained low load cycle.
+   - Begin with one healthy baseline and cap the gateway fleet at two Machines. Use staging-only database credentials and generate PostgreSQL sessions through the staging gateway. Hold traffic above the configured threshold for the sustained-high window.
+   - Record time from the first high sample to verified Proxy admission. Query successfully through the staging gateway during the transition and check that only one new Machine and volume appear.
+   - Close the load clients, wait for the cooldown and sustained-low window, and observe the return to a single gateway. Repeat with a held session past the drain deadline and verify restored admission and no Machine deletion.
+   - Restart the controller during admission and drain in separate runs. Confirm that it resumes from its state volume without duplicate capacity or retirement before a confirmed flush.
    - Verify `BASELINE_MACHINE_ID` is never selected for removal and remains healthy (`/readyz` = `200`).
    - Verify cordoning rejects new PostgreSQL sessions (`57P03`) while existing sessions and `CancelRequest` continue to work.
    - Verify `/internal/v1/drain` returns `drained=true` and `metering_confirmed=true` for the exact `op_id`.
@@ -138,7 +148,7 @@ Do **not** enable all gates at once. Verify each gate sequentially:
   - Cordoning rejects new PostgreSQL sessions (`57P03`) while existing sessions and `CancelRequest` continue to work.
 - **Go unit & integration tests (`internal/autoscaler`)**:
   - `decision_only` defaults (`AUTO_REMOVE_ENABLED=false`) and zero Fly mutations under sustained load.
-  - Missing/failing `/internal/v1/metrics` pauses scaling decisions without advancing sustained load counters.
+  - Missing/failing `/internal/v1/metrics` pauses scaling decisions and resets sustained load counters.
   - Scale-out creates cordoned burst with metering volume and verifies readiness, metering, and direct 6PN PostgreSQL TLS (including certificate + hostname validation against real TLS listeners) before admission.
   - Restart recovery reconciles persisted `intent` on the state volume against Fly inventory without creating duplicate volumes or Machines.
   - Ambiguous create timeouts check Fly inventory before retrying (adopting leaked creates or marking `unresolved` to block duplicates).

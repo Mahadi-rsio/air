@@ -23,6 +23,7 @@ type TickResult struct {
 	ActiveConns      int64   `json:"active_conns"`
 	MaxConns         int     `json:"max_conns"`
 	UtilPct          float64 `json:"util_pct"`
+	PeakUtilPct      float64 `json:"peak_util_pct"`
 	SpareConns       int     `json:"spare_conns"`
 	HighTicks        int     `json:"high_ticks"`
 	LowTicks         int     `json:"low_ticks"`
@@ -82,10 +83,10 @@ func NewController(cfg Config, store *Store, fly FlyClient, prober GatewayProber
 	}
 }
 
-func newOpID(prefix string, nowMs int64) string {
-	var b [3]byte
+func newOpID(prefix string) string {
+	var b [6]byte
 	_, _ = rand.Read(b[:])
-	return fmt.Sprintf("%s_%d_%s", prefix, nowMs, hex.EncodeToString(b[:]))
+	return prefix + "_" + hex.EncodeToString(b[:])
 }
 
 // ReconcileOnStartup reconciles persisted pending operations against Fly inventory on controller startup.
@@ -256,7 +257,7 @@ func (c *Controller) reconcileInventory(machines []Machine, volumes []Volume, no
 				if op.CreateAttempted {
 					op.State = OpStateUnresolved
 					op.LastError = "reconcile found volume without machine after attempted create"
-				} else if op.State == OpStateIntent {
+				} else {
 					op.State = OpStateVolumeReady
 				}
 			} else if op.State == OpStateIntent {
@@ -281,14 +282,8 @@ func (c *Controller) reconcileInventory(machines []Machine, volumes []Volume, no
 			switch op.State {
 			case OpStateDraining:
 				if mm == nil {
-					op.State = OpStateDeleted
-					op.UpdatedAtMs = nowMs
-				} else if mm.State == "stopped" {
-					op.State = OpStateStopped
-					op.UpdatedAtMs = nowMs
-				} else {
 					op.State = OpStateDeferred
-					op.LastError = "controller restarted while draining; deferred for safe retry"
+					op.LastError = "Machine absent before metering flush was confirmed"
 					op.UpdatedAtMs = nowMs
 				}
 			case OpStateFlushed:
@@ -316,7 +311,7 @@ func (c *Controller) reconcileInventory(machines []Machine, volumes []Volume, no
 			if m.ID == baselineID {
 				role = "baseline"
 			} else if role == "" {
-				role = "burst"
+				role = "unmanaged"
 			}
 			vmSize := fmt.Sprintf("%s-%d", m.Config.Guest.CPUKind, m.Config.Guest.CPUs)
 			existing := s.MachineVolumes[m.ID]
@@ -341,6 +336,7 @@ func (c *Controller) reconcileInventory(machines []Machine, volumes []Volume, no
 }
 
 type aggregatedMetrics struct {
+	PeakUtilPct float64
 	ActiveConns int64
 	MaxConns    int
 	OK          bool
@@ -353,14 +349,19 @@ func (c *Controller) collectGatewayMetrics(ctx context.Context, activeMachines [
 	}
 	var totalActive int64
 	var totalMax int
+	var peakUtilPct float64
 	for _, m := range activeMachines {
 		gm, err := c.prober.FetchMetrics(ctx, m)
 		if err != nil {
 			return aggregatedMetrics{OK: false, Err: fmt.Sprintf("metrics fetch failed for %s: %v", m.ID, err)}
 		}
+		if gm == nil || gm.Global.ActiveConnections < 0 {
+			return aggregatedMetrics{Err: "invalid connection sample from " + m.ID}
+		}
 		if gm.Limits.MaxClientConns <= 0 {
 			return aggregatedMetrics{OK: false, Err: fmt.Sprintf("invalid max_client_conns=%d on %s", gm.Limits.MaxClientConns, m.ID)}
 		}
+		peakUtilPct = max(peakUtilPct, 100*float64(gm.Global.ActiveConnections)/float64(gm.Limits.MaxClientConns))
 		totalActive += gm.Global.ActiveConnections
 		totalMax += gm.Limits.MaxClientConns
 	}
@@ -368,6 +369,7 @@ func (c *Controller) collectGatewayMetrics(ctx context.Context, activeMachines [
 		return aggregatedMetrics{OK: false, Err: "aggregate max_client_conns <= 0"}
 	}
 	return aggregatedMetrics{
+		PeakUtilPct: peakUtilPct,
 		ActiveConns: totalActive,
 		MaxConns:    totalMax,
 		OK:          true,
@@ -411,27 +413,66 @@ func (c *Controller) HandleTick(ctx context.Context, nowMs int64) (TickResult, e
 	c.lastError = ""
 	c.mu.Unlock()
 
+	recoveryResult := TickResult{Mode: c.cfg.Mode, BaselineID: baselineID}
+	if c.cfg.Mode == ModeEnforce {
+		if pending := c.store.PendingScaleInOps(); len(pending) > 0 {
+			res, err := c.resumeScaleIn(ctx, pending[0], machines, recoveryResult, nowMs)
+			c.recordTickResult(res)
+			return res, err
+		}
+	}
+
+	// 1. Check any pending or unresolved scale_out operations.
+	pendingOut := c.store.PendingScaleOutOps()
+	if len(pendingOut) > 0 {
+		op := pendingOut[0]
+		if c.cfg.Mode != ModeEnforce || !c.cfg.AutoAddEnabled || op.State == OpStateUnresolved {
+			res := recoveryResult
+			res.Action = "blocked_unresolved_op"
+			res.OpID = op.OpID
+			res.Reason = op.LastError
+			c.recordTickResult(res)
+			return res, nil
+		}
+		res, err := c.continueScaleOut(ctx, op, machines, volumes, recoveryResult, nowMs)
+		c.recordTickResult(res)
+		return res, err
+	}
+
 	var activeMachines []Machine
 	var burstMachines []Machine
+	replicaCount := 0
+	baselineStarted := false
+	transitional := false
 	for _, m := range machines {
-		if m.State == "started" || m.State == "starting" {
+		if m.State != "destroyed" && m.State != "destroying" {
+			replicaCount++
+		}
+		if m.State != "started" && m.State != "stopped" && m.State != "destroyed" {
+			transitional = true
+		}
+		if m.State == "started" && !m.Cordoned {
+			baselineStarted = baselineStarted || m.ID == baselineID
 			activeMachines = append(activeMachines, m)
-			if m.ID != baselineID {
+			if m.ID != baselineID && m.Config.Metadata["air_role"] == "burst" {
 				burstMachines = append(burstMachines, m)
 			}
 		}
 	}
 
 	metrics := c.collectGatewayMetrics(ctx, activeMachines)
-	if !metrics.OK {
-		st := c.store.Snapshot()
+	if !metrics.OK || !baselineStarted || transitional {
+		if metrics.OK {
+			metrics.Err = "baseline unavailable or Machine lifecycle in transition"
+		}
+		if err := c.store.Update(func(s *PersistentState) { s.SustainedHighTicks, s.SustainedLowTicks = 0, 0 }); err != nil {
+			return recoveryResult, err
+		}
 		res := TickResult{
 			Action:         "paused_missing_metrics",
 			Mode:           c.cfg.Mode,
 			ActiveMachines: len(activeMachines),
 			BaselineID:     baselineID,
-			HighTicks:      st.SustainedHighTicks,
-			LowTicks:       st.SustainedLowTicks,
 			Reason:         metrics.Err,
 		}
 		c.recordTickResult(res)
@@ -440,8 +481,8 @@ func (c *Controller) HandleTick(ctx context.Context, nowMs int64) (TickResult, e
 
 	utilPct := (float64(metrics.ActiveConns) / float64(metrics.MaxConns)) * 100.0
 	spareConns := max(0, metrics.MaxConns-int(metrics.ActiveConns))
-	isHighLoad := utilPct >= c.cfg.HighConnUtilPct || spareConns < c.cfg.MinSpareConns
-	isLowLoad := utilPct <= c.cfg.LowConnUtilPct && spareConns >= c.cfg.MinSpareConns*2
+	isHighLoad := metrics.PeakUtilPct >= c.cfg.HighConnUtilPct || spareConns < c.cfg.MinSpareConns
+	isLowLoad := !isHighLoad && utilPct <= c.cfg.LowConnUtilPct && spareConns >= c.cfg.MinSpareConns*2
 
 	var highTicks, lowTicks int
 	var lastOutMs, lastInMs int64
@@ -471,31 +512,15 @@ func (c *Controller) HandleTick(ctx context.Context, nowMs int64) (TickResult, e
 		ActiveConns:    metrics.ActiveConns,
 		MaxConns:       metrics.MaxConns,
 		UtilPct:        utilPct,
+		PeakUtilPct:    metrics.PeakUtilPct,
 		SpareConns:     spareConns,
 		HighTicks:      highTicks,
 		LowTicks:       lowTicks,
 	}
 
-	// 1. Check any pending or unresolved scale_out operations.
-	pendingOut := c.store.PendingScaleOutOps()
-	if len(pendingOut) > 0 {
-		op := pendingOut[0]
-		if c.cfg.Mode != ModeEnforce || op.State == OpStateUnresolved {
-			res := baseRes
-			res.Action = "blocked_unresolved_op"
-			res.OpID = op.OpID
-			res.Reason = op.LastError
-			c.recordTickResult(res)
-			return res, nil
-		}
-		res, err := c.continueScaleOut(ctx, op, machines, volumes, baseRes, nowMs)
-		c.recordTickResult(res)
-		return res, err
-	}
-
 	// 2. Evaluate Scale-Out (auto-add).
 	scaleOutCooldownOK := lastOutMs == 0 || (nowMs-lastOutMs) >= c.cfg.ScaleOutCooldown.Milliseconds()
-	if c.cfg.AutoAddEnabled && highTicks >= c.cfg.SustainedHighTicks && len(activeMachines) < c.cfg.MaxReplicas && scaleOutCooldownOK {
+	if c.cfg.AutoAddEnabled && highTicks >= c.cfg.SustainedHighTicks && replicaCount < c.cfg.MaxReplicas && scaleOutCooldownOK {
 		if c.cfg.Mode != ModeEnforce {
 			res := baseRes
 			res.Action = "decision_scale_out"
@@ -508,7 +533,7 @@ func (c *Controller) HandleTick(ctx context.Context, nowMs int64) (TickResult, e
 	}
 
 	// 3. Evaluate Scale-In (auto-remove, disabled by default).
-	scaleInCooldownOK := lastInMs == 0 || (nowMs-lastInMs) >= c.cfg.ScaleInCooldown.Milliseconds()
+	scaleInCooldownOK := max(lastInMs, lastOutMs) == 0 || (nowMs-max(lastInMs, lastOutMs)) >= c.cfg.ScaleInCooldown.Milliseconds()
 	if c.cfg.AutoRemoveEnabled && len(burstMachines) > 0 && lowTicks >= c.cfg.SustainedLowTicks && scaleInCooldownOK {
 		if c.cfg.BaselineMachineID == "" {
 			res := baseRes
@@ -529,7 +554,21 @@ func (c *Controller) HandleTick(ctx context.Context, nowMs int64) (TickResult, e
 			c.recordTickResult(res)
 			return res, nil
 		}
+		sort.Slice(burstMachines, func(i, j int) bool { return burstMachines[i].ID < burstMachines[j].ID })
 		targetBurst := burstMachines[0]
+		remaining := make([]Machine, 0, len(activeMachines)-1)
+		for _, m := range activeMachines {
+			if m.ID != targetBurst.ID {
+				remaining = append(remaining, m)
+			}
+		}
+		capacity := c.collectGatewayMetrics(ctx, remaining)
+		if !capacity.OK || float64(metrics.ActiveConns)*100 >= float64(capacity.MaxConns)*c.cfg.HighConnUtilPct ||
+			int64(capacity.MaxConns)-metrics.ActiveConns < int64(c.cfg.MinSpareConns) {
+			baseRes.Action = "defer_scale_in_insufficient_capacity"
+			c.recordTickResult(baseRes)
+			return baseRes, nil
+		}
 		if c.cfg.Mode != ModeEnforce {
 			res := baseRes
 			res.Action = "decision_scale_in"
@@ -556,7 +595,7 @@ func (c *Controller) recordTickResult(res TickResult) {
 }
 
 func (c *Controller) executeScaleOut(ctx context.Context, machines []Machine, volumes []Volume, baselineID string, baseRes TickResult, nowMs int64) (TickResult, error) {
-	opID := newOpID("out", nowMs)
+	opID := newOpID("out")
 	if err := c.store.Update(func(s *PersistentState) {
 		s.Operations[opID] = &Operation{
 			OpID:        opID,
@@ -627,6 +666,23 @@ func (c *Controller) executeScaleOut(ctx context.Context, machines []Machine, vo
 		return res, nil
 	}
 
+	return c.createBurst(ctx, opID, *vol, machines, baselineID, baseRes, nowMs)
+}
+
+func (c *Controller) createBurst(ctx context.Context, opID string, vol Volume, machines []Machine, baselineID string, baseRes TickResult, nowMs int64) (TickResult, error) {
+
+	var baseline *Machine
+	for i := range machines {
+		if machines[i].ID == baselineID {
+			baseline = &machines[i]
+			break
+		}
+	}
+	if baseline == nil || baseline.State != "started" || baseline.Cordoned || baseline.Config.Image == "" {
+		baseRes.Action = "defer_scale_out_baseline_unavailable"
+		return baseRes, nil
+	}
+
 	if err := c.store.Update(func(s *PersistentState) {
 		if op := s.Operations[opID]; op != nil {
 			op.State = OpStateVolumeReady
@@ -638,13 +694,6 @@ func (c *Controller) executeScaleOut(ctx context.Context, machines []Machine, vo
 		return baseRes, err
 	}
 
-	var baseline *Machine
-	for i := range machines {
-		if machines[i].ID == baselineID {
-			baseline = &machines[i]
-			break
-		}
-	}
 	req := c.buildBurstMachineRequest(opID, vol.ID, baseline)
 	created, err := c.fly.CreateMachine(ctx, req)
 	if err != nil {
@@ -685,16 +734,18 @@ func (c *Controller) executeScaleOut(ctx context.Context, machines []Machine, vo
 		return res, nil
 	}
 
-	_ = c.store.Update(func(s *PersistentState) {
+	if err := c.store.Update(func(s *PersistentState) {
 		if op := s.Operations[opID]; op != nil {
 			op.State = OpStateMachineCreated
 			op.MachineID = created.ID
 			op.VolumeID = vol.ID
 			op.UpdatedAtMs = nowMs
 		}
-	})
+	}); err != nil {
+		return baseRes, err
+	}
 
-	return c.verifyAndAdmitBurst(ctx, opID, *created, *vol, baseRes, nowMs)
+	return c.verifyAndAdmitBurst(ctx, opID, *created, vol, baseRes, nowMs)
 }
 
 func (c *Controller) buildBurstMachineRequest(opID, volumeID string, baseline *Machine) CreateMachineRequest {
@@ -722,14 +773,15 @@ func (c *Controller) buildBurstMachineRequest(opID, volumeID string, baseline *M
 
 	env["AIR_BILLING_ENABLED"] = "true"
 	env["AIR_METERING_LOG_DIR"] = "/var/lib/air-gateway/metering"
-	env["AIR_GATEWAY_CORDONED"] = "true"
+	env["AIR_GATEWAY_CORDONED"] = "false"
 	env["AIR_GATEWAY_DISCOVERY_HOST"] = c.cfg.AppName + ".internal"
 	env["AIR_GATEWAY_PEER_ADMIN_PORT"] = "9093"
 	env["AIR_GATEWAY_PRIVATE_HTTP_ADDR"] = fmt.Sprintf("[::]:%d", c.cfg.GatewayPrivateHTTPPort)
 
 	return CreateMachineRequest{
-		Region:     c.cfg.Region,
-		SkipLaunch: false,
+		Region:                  c.cfg.Region,
+		SkipLaunch:              false,
+		SkipServiceRegistration: true,
 		Config: MachineConfig{
 			Image: image,
 			Env:   env,
@@ -745,7 +797,6 @@ func (c *Controller) buildBurstMachineRequest(opID, volumeID string, baseline *M
 				"air_role":  "burst",
 				"air_op_id": opID,
 			},
-			SkipServiceRegistration: true,
 		},
 	}
 }
@@ -753,6 +804,9 @@ func (c *Controller) buildBurstMachineRequest(opID, volumeID string, baseline *M
 func (c *Controller) continueScaleOut(ctx context.Context, op *Operation, machines []Machine, volumes []Volume, baseRes TickResult, nowMs int64) (TickResult, error) {
 	mm := findMachineForOp(machines, op)
 	mv := findVolumeForOp(volumes, op)
+	if mm == nil && mv != nil && !op.CreateAttempted && mv.AttachedMachineID == "" {
+		return c.createBurst(ctx, op.OpID, *mv, machines, baseRes.BaselineID, baseRes, nowMs)
+	}
 	if mm == nil || mv == nil {
 		_ = c.store.Update(func(s *PersistentState) {
 			if cur := s.Operations[op.OpID]; cur != nil {
@@ -790,7 +844,7 @@ func (c *Controller) verifyAndAdmitBurst(ctx context.Context, opID string, machi
 	meteringOK := false
 	if subsystemsOK {
 		ms, err := c.prober.CheckMeteringStatus(ctx, machine)
-		if err == nil && ms != nil && ms.Writable && ms.SinkHealthy && !ms.Blocked {
+		if err == nil && ms != nil && ms.BillingEnabled && ms.Writable && ms.SinkConfigured && ms.SinkHealthy && !ms.Blocked {
 			meteringOK = true
 		}
 	}
@@ -805,7 +859,7 @@ func (c *Controller) verifyAndAdmitBurst(ctx context.Context, opID string, machi
 	if !subsystemsOK || !meteringOK || !tlsPGOK {
 		_ = c.store.Update(func(s *PersistentState) {
 			if op := s.Operations[opID]; op != nil {
-				op.State = OpStateFailed
+				op.State = OpStateMachineCreated
 				op.LastError = fmt.Sprintf("burst verification failed (subsystems=%v metering=%v tls_pg=%v)", subsystemsOK, meteringOK, tlsPGOK)
 				op.UpdatedAtMs = nowMs
 			}
@@ -817,17 +871,19 @@ func (c *Controller) verifyAndAdmitBurst(ctx context.Context, opID string, machi
 		return res, nil
 	}
 
-	_ = c.store.Update(func(s *PersistentState) {
+	if err := c.store.Update(func(s *PersistentState) {
 		if op := s.Operations[opID]; op != nil {
 			op.State = OpStateReadyVerified
 			op.UpdatedAtMs = nowMs
 		}
-	})
+	}); err != nil {
+		return baseRes, err
+	}
 
 	if err := c.prober.Uncordon(ctx, machine); err != nil {
 		_ = c.store.Update(func(s *PersistentState) {
 			if op := s.Operations[opID]; op != nil {
-				op.State = OpStateFailed
+				op.State = OpStateReadyVerified
 				op.LastError = "uncordon failed: " + err.Error()
 				op.UpdatedAtMs = nowMs
 			}
@@ -839,33 +895,14 @@ func (c *Controller) verifyAndAdmitBurst(ctx context.Context, opID string, machi
 		return res, err
 	}
 
-	updatedCfg := machine.Config
-	if updatedCfg.Env == nil {
-		updatedCfg.Env = make(map[string]string)
-	} else {
-		envCopy := make(map[string]string, len(updatedCfg.Env))
-		for k, v := range updatedCfg.Env {
-			envCopy[k] = v
-		}
-		updatedCfg.Env = envCopy
-	}
-	updatedCfg.Env["AIR_GATEWAY_CORDONED"] = "false"
-	updatedCfg.SkipServiceRegistration = false
-
-	if _, err := c.fly.UpdateMachine(ctx, machine.ID, updatedCfg); err != nil {
-		_ = c.store.Update(func(s *PersistentState) {
-			if op := s.Operations[opID]; op != nil {
-				op.State = OpStateFailed
-				op.LastError = "fly update skip_service_registration=false failed: " + err.Error()
-				op.UpdatedAtMs = nowMs
-			}
-		})
+	if err := c.fly.SetMachineCordoned(ctx, machine.ID, false); err != nil {
 		return baseRes, err
 	}
 
-	_ = c.store.Update(func(s *PersistentState) {
+	if err := c.store.Update(func(s *PersistentState) {
 		if op := s.Operations[opID]; op != nil {
 			op.State = OpStateAdmitted
+			op.LastError = ""
 			op.UpdatedAtMs = nowMs
 		}
 		s.LastScaleOutAtMs = nowMs
@@ -881,7 +918,9 @@ func (c *Controller) verifyAndAdmitBurst(ctx context.Context, opID string, machi
 			CreatedAtMs: nowMs,
 			UpdatedAtMs: nowMs,
 		}
-	})
+	}); err != nil {
+		return baseRes, err
+	}
 
 	res := baseRes
 	res.Action = "scale_out_admitted"
@@ -907,7 +946,7 @@ func (c *Controller) executeScaleIn(ctx context.Context, burst Machine, baseline
 		return res, nil
 	}
 
-	opID := newOpID("in", nowMs)
+	opID := newOpID("in")
 	volID := ""
 	if len(burst.Config.Mounts) > 0 {
 		volID = burst.Config.Mounts[0].Volume
@@ -926,14 +965,14 @@ func (c *Controller) executeScaleIn(ctx context.Context, burst Machine, baseline
 		return baseRes, err
 	}
 
-	// 1. Cordon via Fly skip_service_registration=true + Gateway /internal/v1/cordon.
-	cordonedCfg := burst.Config
-	cordonedCfg.SkipServiceRegistration = true
-	if _, err := c.fly.UpdateMachine(ctx, burst.ID, cordonedCfg); err != nil {
+	return c.drainAndStop(ctx, burst, opID, volID, baseRes, nowMs)
+}
+
+func (c *Controller) drainAndStop(ctx context.Context, burst Machine, opID, volID string, baseRes TickResult, nowMs int64) (TickResult, error) {
+	if err := c.fly.SetMachineCordoned(ctx, burst.ID, true); err != nil {
 		return baseRes, err
 	}
 	if err := c.prober.Cordon(ctx, burst); err != nil {
-		_ = c.restoreBurstAdmission(ctx, burst)
 		return baseRes, err
 	}
 
@@ -942,6 +981,7 @@ func (c *Controller) executeScaleIn(ctx context.Context, burst Machine, baseline
 	ackValid := drainErr == nil && ack != nil &&
 		ack.OpID == opID &&
 		ack.Drained &&
+		ack.ActiveClients == 0 && ack.ActiveBackends == 0 &&
 		ack.MeteringConfirmed &&
 		ack.PendingBatches == 0 &&
 		ack.QuarantinedCount == 0 &&
@@ -949,7 +989,9 @@ func (c *Controller) executeScaleIn(ctx context.Context, burst Machine, baseline
 		!ack.Blocked
 
 	if !ackValid {
-		c.restoreBurstAdmission(ctx, burst)
+		if err := c.restoreBurstAdmission(ctx, burst); err != nil {
+			return baseRes, err
+		}
 		errMsg := "drain or metering confirmation failed"
 		if ack != nil && ack.Error != "" {
 			errMsg = ack.Error
@@ -962,6 +1004,7 @@ func (c *Controller) executeScaleIn(ctx context.Context, burst Machine, baseline
 				op.LastError = errMsg
 				op.UpdatedAtMs = nowMs
 			}
+			s.SustainedLowTicks = 0
 		})
 		res := baseRes
 		res.Action = "scale_in_deferred"
@@ -971,12 +1014,14 @@ func (c *Controller) executeScaleIn(ctx context.Context, burst Machine, baseline
 		return res, nil
 	}
 
-	_ = c.store.Update(func(s *PersistentState) {
+	if err := c.store.Update(func(s *PersistentState) {
 		if op := s.Operations[opID]; op != nil {
 			op.State = OpStateFlushed
 			op.UpdatedAtMs = nowMs
 		}
-	})
+	}); err != nil {
+		return baseRes, err
+	}
 
 	// 3. Stop Machine and confirm it is stopped before deletion.
 	if err := c.fly.StopMachine(ctx, burst.ID); err != nil {
@@ -1003,33 +1048,34 @@ func (c *Controller) executeScaleIn(ctx context.Context, burst Machine, baseline
 		if inspected != nil {
 			stateStr = inspected.State
 		}
-		_ = c.store.Update(func(s *PersistentState) {
-			if op := s.Operations[opID]; op != nil {
-				op.State = OpStateDeferred
-				op.LastError = fmt.Sprintf("machine state %s != stopped", stateStr)
-				op.UpdatedAtMs = nowMs
-			}
-		})
 		res := baseRes
 		res.Action = "scale_in_deferred_not_stopped"
+		res.Reason = fmt.Sprintf("Machine state %s has not reached stopped", stateStr)
 		res.OpID = opID
 		res.MachineID = burst.ID
 		return res, nil
 	}
 
-	_ = c.store.Update(func(s *PersistentState) {
+	if err := c.store.Update(func(s *PersistentState) {
 		if op := s.Operations[opID]; op != nil {
 			op.State = OpStateStopped
 			op.UpdatedAtMs = nowMs
 		}
-	})
+	}); err != nil {
+		return baseRes, err
+	}
+
+	return c.deleteStoppedBurst(ctx, burst, opID, volID, baseRes, nowMs)
+}
+
+func (c *Controller) deleteStoppedBurst(ctx context.Context, burst Machine, opID, volID string, baseRes TickResult, nowMs int64) (TickResult, error) {
 
 	// 4. Delete ONLY the stopped burst Machine and RETAIN its volume.
 	if err := c.fly.DeleteMachine(ctx, burst.ID); err != nil {
 		return baseRes, err
 	}
 
-	_ = c.store.Update(func(s *PersistentState) {
+	if err := c.store.Update(func(s *PersistentState) {
 		if op := s.Operations[opID]; op != nil {
 			op.State = OpStateDeleted
 			op.UpdatedAtMs = nowMs
@@ -1049,7 +1095,9 @@ func (c *Controller) executeScaleIn(ctx context.Context, burst Machine, baseline
 				UpdatedAtMs: nowMs,
 			}
 		}
-	})
+	}); err != nil {
+		return baseRes, err
+	}
 
 	res := baseRes
 	res.Action = "scale_in_deleted_machine_retained_volume"
@@ -1063,8 +1111,39 @@ func (c *Controller) restoreBurstAdmission(ctx context.Context, burst Machine) e
 	if err := c.prober.Uncordon(ctx, burst); err != nil {
 		return err
 	}
-	restoredCfg := burst.Config
-	restoredCfg.SkipServiceRegistration = false
-	_, err := c.fly.UpdateMachine(ctx, burst.ID, restoredCfg)
-	return err
+	return c.fly.SetMachineCordoned(ctx, burst.ID, false)
+}
+
+func (c *Controller) resumeScaleIn(ctx context.Context, op *Operation, machines []Machine, res TickResult, nowMs int64) (TickResult, error) {
+	res.Action, res.OpID, res.MachineID = "scale_in_recovery_wait", op.OpID, op.MachineID
+	if !c.cfg.AutoRemoveEnabled || c.cfg.BaselineMachineID == "" || op.MachineID == c.cfg.BaselineMachineID {
+		return res, nil
+	}
+	burst := findMachineForOp(machines, op)
+	if burst == nil || burst.Config.Metadata["air_role"] != "burst" {
+		return res, nil
+	}
+	if burst.State == "started" {
+		// A restart can invalidate the old drain acknowledgement and restore admission.
+		if err := c.restoreBurstAdmission(ctx, *burst); err != nil {
+			return res, err
+		}
+		return res, c.store.Update(func(s *PersistentState) {
+			s.Operations[op.OpID].State = OpStateDeferred
+			s.Operations[op.OpID].UpdatedAtMs = nowMs
+			s.SustainedLowTicks = 0
+		})
+	}
+	if burst.State == "stopped" && op.State == OpStateStopped {
+		return c.deleteStoppedBurst(ctx, *burst, op.OpID, op.VolumeID, res, nowMs)
+	}
+	if burst.State == "stopped" && op.State == OpStateDraining {
+		// The machine stopped without a recorded flush. Keep its volume attached.
+		return res, c.store.Update(func(s *PersistentState) {
+			s.Operations[op.OpID].State = OpStateDeferred
+			s.Operations[op.OpID].LastError = "stopped before metering flush was confirmed"
+			s.Operations[op.OpID].UpdatedAtMs = nowMs
+		})
+	}
+	return res, nil
 }

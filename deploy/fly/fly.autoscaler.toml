@@ -5,9 +5,9 @@ primary_region = "sin"
   dockerfile = "../../Dockerfile.autoscaler"
 
 [env]
-  FLY_APP_NAME = "air-pg-gateway"
+  AUTOSCALER_TARGET_APP = "air-pg-gateway"
   FLY_API_BASE = "https://api.machines.dev/v1"
-  FLY_REGION = "sin"
+  AUTOSCALER_TARGET_REGION = "sin"
   AUTOSCALER_MODE = "decision_only"
   AUTO_ADD_ENABLED = "true"
   AUTO_REMOVE_ENABLED = "false"

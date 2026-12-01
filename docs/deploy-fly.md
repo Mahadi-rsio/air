@@ -277,6 +277,8 @@ SELECT * FROM accounts;
 
 ## 7. Troubleshooting & Operational Tips
 
+- For optional gateway autoscaling, start with the [dedicated Fly controller runbook](gateway-autoscaling-runbook.md). Validate scale-out and metering-safe scale-in in isolated staging before enabling enforcement in production.
+
 - **Fast Deployments with `Dockerfile.server-fly`**: Full compilation of patched PostgreSQL 17 and `air_smgr.so` takes ~8 minutes. `deploy/fly/Dockerfile.server-fly` compiles only Go binaries and overlays them on top of `ghcr.io/mahadi-rsio/air:server-v2.0.28`, deploying updates in under 45 seconds.
 - **Volume Permissions**: Volumes mounted by Fly are initially owned by `root`. The startup entrypoint scripts ([`scripts/pageserver-entrypoint.sh`](../scripts/pageserver-entrypoint.sh) and [`scripts/read-engine-entrypoint.sh`](../scripts/read-engine-entrypoint.sh)) automatically `chown` the data directories before switching to unprivileged users.
 - **Monitoring & Metrics**:

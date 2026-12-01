@@ -33,7 +33,7 @@ type mockFly struct {
 	volumeCalls       int
 	stopCalls         int
 	deleteCalls       int
-	updateCalls       int
+	routingCalls      int
 	stayStarting      bool
 	nextSeq           int
 }
@@ -88,6 +88,7 @@ func (f *mockFly) CreateMachine(_ context.Context, req CreateMachineRequest) (*M
 		PrivateIP: "fdaa:0:1::" + strconv.Itoa(10+f.nextSeq),
 		CreatedAt: "2026-11-28T00:00:00Z",
 		Config:    req.Config,
+		Cordoned:  req.SkipServiceRegistration,
 	}
 	if len(req.Config.Mounts) > 0 {
 		volID := req.Config.Mounts[0].Volume
@@ -103,17 +104,17 @@ func (f *mockFly) CreateMachine(_ context.Context, req CreateMachineRequest) (*M
 	return &m, nil
 }
 
-func (f *mockFly) UpdateMachine(_ context.Context, id string, cfg MachineConfig) (*Machine, error) {
+func (f *mockFly) SetMachineCordoned(_ context.Context, id string, cordoned bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.updateCalls++
+	f.routingCalls++
 	m, ok := f.machines[id]
 	if !ok {
-		return nil, errors.New("not found")
+		return errors.New("not found")
 	}
-	m.Config = cfg
+	m.Cordoned = cordoned
 	f.machines[id] = m
-	return &m, nil
+	return nil
 }
 
 func (f *mockFly) StopMachine(_ context.Context, id string) error {
@@ -177,19 +178,19 @@ func (f *mockFly) CreateVolume(_ context.Context, req CreateVolumeRequest) (*Vol
 }
 
 type mockProber struct {
-	mu              sync.Mutex
-	activeConns     int64
-	maxConns        int
-	metricsErr      error
-	readinessByID   map[string]*ReadinessReport
-	meteringOK      bool
-	tlsErr          error
-	drainResultFn   func(m Machine, opID string) (*DrainResult, error)
-	cordonCalls     int
-	uncordonCalls   int
-	drainCalls      int
-	tlsVerifyCalls  int
-	metricsCalls    int
+	mu             sync.Mutex
+	activeConns    int64
+	maxConns       int
+	metricsErr     error
+	readinessByID  map[string]*ReadinessReport
+	meteringOK     bool
+	tlsErr         error
+	drainResultFn  func(m Machine, opID string) (*DrainResult, error)
+	cordonCalls    int
+	uncordonCalls  int
+	drainCalls     int
+	tlsVerifyCalls int
+	metricsCalls   int
 }
 
 func newMockProber(active int64, maxConns int) *mockProber {
@@ -360,7 +361,7 @@ func TestDecisionOnly_NeverMutatesFlyAndPausesOnMissingMetrics(t *testing.T) {
 	if res.Action != "decision_scale_out" || res.Mode != ModeDecisionOnly {
 		t.Fatalf("expected decision_scale_out in decision_only mode, got %+v", res)
 	}
-	if fly.createCalls != 0 || fly.volumeCalls != 0 || fly.updateCalls != 0 || fly.deleteCalls != 0 {
+	if fly.createCalls != 0 || fly.volumeCalls != 0 || fly.routingCalls != 0 || fly.deleteCalls != 0 {
 		t.Fatalf("expected zero Fly mutations in decision_only mode")
 	}
 }
@@ -403,7 +404,7 @@ func TestScaleOut_VerifyReadinessMeteringAndTLSBeforeAdmission(t *testing.T) {
 			burst = m
 		}
 	}
-	if burst.Config.SkipServiceRegistration {
+	if burst.Cordoned {
 		t.Fatalf("expected admitted burst to have skip_service_registration=false")
 	}
 	if burst.Config.Env["AIR_GATEWAY_CORDONED"] != "false" {
@@ -432,11 +433,10 @@ func TestRestartRecovery_ResumesPendingScaleOutWithoutDuplicateCreate(t *testing
 	burstM, _ := fly.CreateMachine(context.Background(), CreateMachineRequest{
 		Region: "sin",
 		Config: MachineConfig{
-			Image:                   baseM.Config.Image,
-			Guest:                   GuestConfig{CPUKind: "shared", CPUs: 4, MemoryMB: 1024},
-			Mounts:                  []MountConfig{{Volume: vol.ID, Path: "/var/lib/air-gateway"}},
-			Metadata:                map[string]string{"air_role": "burst", "air_op_id": opID},
-			SkipServiceRegistration: true,
+			Image:    baseM.Config.Image,
+			Guest:    GuestConfig{CPUKind: "shared", CPUs: 4, MemoryMB: 1024},
+			Mounts:   []MountConfig{{Volume: vol.ID, Path: "/var/lib/air-gateway"}},
+			Metadata: map[string]string{"air_role": "burst", "air_op_id": opID},
 		},
 	})
 	fly.createCalls = 0
@@ -643,7 +643,7 @@ func TestMeteringSafeScaleIn_DeferOnUnconfirmedAndRetainVolumeOnSuccess(t *testi
 			t.Fatalf("must not stop or delete machine when metering ack is unconfirmed")
 		}
 		m, _ := fly.GetMachine(context.Background(), "m_burst_1")
-		if m.Config.SkipServiceRegistration {
+		if m.Cordoned {
 			t.Fatalf("expected skip_service_registration=false restored after deferred drain")
 		}
 	})
@@ -845,5 +845,122 @@ func TestHTTPServer_AuthAndStatus(t *testing.T) {
 	}
 	if snap.Mode != ModeDecisionOnly {
 		t.Fatalf("expected decision_only in status, got %s", snap.Mode)
+	}
+}
+
+func TestFlyMachineRoutingUsesCreateFlagAndDedicatedEndpoints(t *testing.T) {
+	var calls []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		if r.URL.Path == "/apps/staging/machines" {
+			var payload struct {
+				SkipRegistration bool           `json:"skip_service_registration"`
+				Config           map[string]any `json:"config"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || !payload.SkipRegistration {
+				t.Errorf("expected a top-level skip_service_registration flag, got %+v, %v", payload, err)
+			}
+			if _, exists := payload.Config["skip_service_registration"]; exists {
+				t.Error("unexpected nested skip_service_registration")
+			}
+			_, _ = io.WriteString(w, `{"id":"burst"}`)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewHTTPFlyClient(srv.URL, "staging", "test-token", time.Second)
+	ctx := context.Background()
+	if _, err := client.CreateMachine(ctx, CreateMachineRequest{SkipServiceRegistration: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, cordoned := range []bool{true, false} {
+		if err := client.SetMachineCordoned(ctx, "burst", cordoned); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := "POST /apps/staging/machines,POST /apps/staging/machines/burst/cordon,POST /apps/staging/machines/burst/uncordon"
+	if got := strings.Join(calls, ","); got != want {
+		t.Fatalf("unexpected Machine API calls: %s", got)
+	}
+}
+
+func TestScaleInRestartDoesNotDeleteMachineStoppedBeforeFlush(t *testing.T) {
+	baseline, volume := baselineFixture()
+	burst := Machine{
+		ID: "burst", State: "stopped", Cordoned: true,
+		Config: MachineConfig{Metadata: map[string]string{"air_role": "burst"}},
+	}
+	fly := newMockFly([]Machine{baseline, burst}, []Volume{volume})
+	cfg := testConfig(t)
+	cfg.Mode, cfg.AutoRemoveEnabled = ModeEnforce, true
+	store, err := NewStore(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Update(func(state *PersistentState) {
+		state.Operations["drain"] = &Operation{
+			OpID: "drain", Kind: OpKindScaleIn, MachineID: burst.ID, State: OpStateDraining,
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p := newMockProber(0, 256)
+	p.metricsErr = errors.New("metrics unavailable")
+	ctrl := NewController(cfg, store, fly, p)
+	if _, err := ctrl.HandleTick(context.Background(), 1000); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.Snapshot().Operations["drain"].State; got != OpStateDeferred {
+		t.Fatalf("expected deferred retirement, got %s", got)
+	}
+	if fly.deleteCalls != 0 || fly.stopCalls != 0 {
+		t.Fatal("recovery must retain a Machine stopped before metering was confirmed")
+	}
+}
+
+func TestScaleInNeverSelectsUnmanagedMachine(t *testing.T) {
+	baseline, volume := baselineFixture()
+	unmanaged := Machine{ID: "manual", State: "started"}
+	fly := newMockFly([]Machine{baseline, unmanaged}, []Volume{volume})
+	cfg := testConfig(t)
+	cfg.Mode, cfg.AutoRemoveEnabled, cfg.SustainedLowTicks = ModeEnforce, true, 1
+	store, err := NewStore(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := NewController(cfg, store, fly, newMockProber(0, 256)).HandleTick(context.Background(), 1000)
+	if err != nil || res.Action != "noop" || fly.routingCalls != 0 || fly.deleteCalls != 0 {
+		t.Fatalf("unmanaged Machine must be untouched, got %+v, %v", res, err)
+	}
+}
+
+func TestScaleOutThenInReusesTheDetachedVolume(t *testing.T) {
+	baseline, volume := baselineFixture()
+	fly := newMockFly([]Machine{baseline}, []Volume{volume})
+	cfg := testConfig(t)
+	cfg.Mode, cfg.AutoRemoveEnabled = ModeEnforce, true
+	cfg.SustainedHighTicks, cfg.SustainedLowTicks = 1, 1
+	store, err := NewStore(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prober := newMockProber(900, 1024)
+	ctrl := NewController(cfg, store, fly, prober)
+	tick := func(ms int64, want string) TickResult {
+		t.Helper()
+		result, err := ctrl.HandleTick(context.Background(), ms)
+		if err != nil || result.Action != want {
+			t.Fatalf("expected %s, got %+v, %v", want, result, err)
+		}
+		return result
+	}
+	first := tick(1000, "scale_out_admitted")
+	prober.activeConns = 0
+	tick(2000, "noop")
+	tick(61000, "scale_in_deleted_machine_retained_volume")
+	prober.activeConns = 900
+	second := tick(121000, "scale_out_admitted")
+	if first.MachineID == second.MachineID || first.RetainedVolumeID != second.RetainedVolumeID || fly.volumeCalls != 1 {
+		t.Fatalf("expected new burst Machine on the existing volume, got first=%+v second=%+v", first, second)
 	}
 }

@@ -176,6 +176,10 @@ func (s *Store) saveLocked() error {
 func (s *Store) Snapshot() PersistentState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.snapshotLocked()
+}
+
+func (s *Store) snapshotLocked() PersistentState {
 	out := PersistentState{
 		Operations:         make(map[string]*Operation, len(s.state.Operations)),
 		MachineVolumes:     make(map[string]*MachineVolume, len(s.state.MachineVolumes)),
@@ -206,8 +210,13 @@ func (s *Store) Snapshot() PersistentState {
 func (s *Store) Update(fn func(st *PersistentState)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	previous := s.snapshotLocked()
 	fn(&s.state)
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		s.state = previous
+		return err
+	}
+	return nil
 }
 
 // PendingScaleOutOps returns all scale_out operations that are not yet terminal.

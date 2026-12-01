@@ -1,6 +1,8 @@
 package autoscaler
 
 import (
+	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -117,10 +119,10 @@ func envFloat(key string, fallback float64) float64 {
 // LoadConfig loads autoscaler configuration from environment variables.
 func LoadConfig() Config {
 	c := DefaultConfig()
-	c.AppName = envStr("FLY_APP_NAME", c.AppName)
+	c.AppName = envStr("AUTOSCALER_TARGET_APP", c.AppName)
 	c.FlyAPIBase = strings.TrimRight(envStr("FLY_API_BASE", c.FlyAPIBase), "/")
 	c.FlyAPIToken = envStr("FLY_API_TOKEN", "")
-	c.Region = envStr("FLY_REGION", c.Region)
+	c.Region = envStr("AUTOSCALER_TARGET_REGION", envStr("FLY_REGION", c.Region))
 	c.InternalToken = envStr("AIR_INTERNAL_TOKEN", "")
 
 	mode := strings.ToLower(envStr("AUTOSCALER_MODE", c.Mode))
@@ -157,4 +159,19 @@ func LoadConfig() Config {
 	c.TickInterval = time.Duration(envInt("AUTOSCALER_TICK_INTERVAL_SEC", int(c.TickInterval.Seconds()), 1)) * time.Second
 	c.FlyAPITimeout = time.Duration(envInt("FLY_API_TIMEOUT_MS", int(c.FlyAPITimeout.Milliseconds()), 500)) * time.Millisecond
 	return c
+}
+
+// Validate rejects settings that make the control loop unsafe or unusable.
+func (c Config) Validate() error {
+	if math.IsNaN(c.LowConnUtilPct) || math.IsNaN(c.HighConnUtilPct) ||
+		c.LowConnUtilPct < 0 || c.HighConnUtilPct > 100 || c.LowConnUtilPct >= c.HighConnUtilPct {
+		return fmt.Errorf("connection utilization thresholds must satisfy 0 <= low < high <= 100")
+	}
+	if c.FlyAPIToken == "" || c.InternalToken == "" {
+		return fmt.Errorf("FLY_API_TOKEN and AIR_INTERNAL_TOKEN are required")
+	}
+	if c.Mode == ModeEnforce && c.BaselineMachineID == "" {
+		return fmt.Errorf("BASELINE_MACHINE_ID is required in enforce mode")
+	}
+	return nil
 }
