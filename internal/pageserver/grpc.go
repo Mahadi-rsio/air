@@ -218,6 +218,26 @@ func (s *grpcServer) authorize(ctx context.Context) error {
 	return status.Error(codes.Unauthenticated, "unauthorized")
 }
 
+// validateRequestIDs rejects tenant/generation identifiers that could escape the
+// tenant directory (path traversal) before any handler uses them in file paths.
+func validateRequestIDs(req any) error {
+	if r, ok := req.(interface{ GetTenantId() string }); ok {
+		if id := r.GetTenantId(); id != "" {
+			if err := tenant.ValidateID(id); err != nil {
+				return status.Error(codes.InvalidArgument, err.Error())
+			}
+		}
+	}
+	if r, ok := req.(interface{ GetGeneration() string }); ok {
+		if g := r.GetGeneration(); g != "" {
+			if err := tenant.ValidateID(g); err != nil {
+				return status.Error(codes.InvalidArgument, err.Error())
+			}
+		}
+	}
+	return nil
+}
+
 func (s *grpcServer) authUnaryInterceptor(
 	ctx context.Context,
 	req any,
@@ -227,6 +247,9 @@ func (s *grpcServer) authUnaryInterceptor(
 	start := time.Now()
 	if err := s.authorize(ctx); err != nil {
 		debugf("grpc", "method=%s auth=DENIED err=%v dur=%s", info.FullMethod, err, time.Since(start))
+		return nil, err
+	}
+	if err := validateRequestIDs(req); err != nil {
 		return nil, err
 	}
 	resp, err := handler(ctx, req)
