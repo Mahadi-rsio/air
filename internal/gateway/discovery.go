@@ -22,12 +22,14 @@ import (
 
 // TenantRoute holds cached routing metadata and backend credentials for a single tenant database.
 type TenantRoute struct {
-	TenantID    string
-	State       string
-	Host        string
-	Port        int
-	SockDir     string
-	AppPassword string
+	TenantID     string
+	State        string
+	Host         string
+	Port         int
+	SockDir      string
+	AppPassword  string
+	Generation   string
+	FencingEpoch int64
 }
 
 // TenantDiscovery maintains the live tenant routing table via Control Plane gRPC
@@ -596,10 +598,11 @@ func (d *TenantDiscovery) syncDatabasesGRPC(parent context.Context) bool {
 			continue
 		}
 		r := TenantRoute{
-			TenantID: db.TenantId,
-			State:    db.State,
-			Port:     int(db.DirectPort),
-			Host:     d.cfg.BackendHost,
+			TenantID:     db.TenantId,
+			State:        db.State,
+			Port:         int(db.DirectPort),
+			Host:         d.cfg.BackendHost,
+			FencingEpoch: db.FencingEpoch,
 		}
 		discovered = append(discovered, r)
 	}
@@ -642,7 +645,9 @@ func (d *TenantDiscovery) watchTenantStream(parent context.Context) {
 		if ev.Type == pb.TenantEventType_TENANT_EVENT_DELETE && ev.Route != nil {
 			d.removeCache(ev.Route.TenantId)
 		} else if ev.Type == pb.TenantEventType_TENANT_EVENT_UPSERT && ev.Route != nil {
-			d.upsertCache(d.fromProtoRoute(ev.Route))
+			r := d.fromProtoRoute(ev.Route)
+			r.FencingEpoch = ev.FencingEpoch
+			d.upsertCache(r)
 		}
 	}
 }
@@ -675,8 +680,16 @@ func (d *TenantDiscovery) discoveryLoop(ctx context.Context) {
 
 func (d *TenantDiscovery) upsertCache(r TenantRoute) {
 	d.cacheMu.Lock()
-	if cur, ok := d.cache[r.TenantID]; ok && r.AppPassword == "" && cur.AppPassword != "" {
-		r.AppPassword = cur.AppPassword
+	if cur, ok := d.cache[r.TenantID]; ok {
+		if r.AppPassword == "" && cur.AppPassword != "" {
+			r.AppPassword = cur.AppPassword
+		}
+		if r.Generation == "" && cur.Generation != "" {
+			r.Generation = cur.Generation
+		}
+		if r.FencingEpoch == 0 && cur.FencingEpoch != 0 {
+			r.FencingEpoch = cur.FencingEpoch
+		}
 	}
 	d.cache[r.TenantID] = r
 	d.cacheMu.Unlock()

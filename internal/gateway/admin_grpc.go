@@ -92,6 +92,7 @@ func (s *gatewayAdminService) RegisterNamespace(ctx context.Context, req *pb.Reg
 		Port:        int(req.GetPort()),
 		SockDir:     req.GetSockDir(),
 		AppPassword: req.GetAppPassword(),
+		Generation:  req.GetPageserverGeneration(),
 	}
 	if route.State == "" {
 		route.State = "ACTIVE"

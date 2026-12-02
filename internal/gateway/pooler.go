@@ -37,6 +37,7 @@ type BackendConn struct {
 	LastClientID  uint64
 	LastUsed      time.Time
 	PreparedStmts map[string]struct{}
+	ReadWatermark string
 }
 
 func (b *BackendConn) Close() {
@@ -115,20 +116,23 @@ type clientSessionState struct {
 	sessionCancel     context.CancelFunc
 	queryMu           sync.Mutex
 	queryCancel       context.CancelFunc
-	sessionVars       map[string]string
-	clientStmts       map[string]PreparedDef
-	currentBackend    *BackendConn
-	txStatus          byte
-	inTxCounted       bool
-	txStartedAt       time.Time
-	sessionPinned     bool
-	backendInFlight   bool
-	sessionWriteLSN   uint64
-	sessionDirtyWrite bool
-	txHasDDL          bool
-	bufTracker        *SessionBufferTracker
-	touchActivity     func()
-	queryCPUStartUs   uint64
+	sessionVars         map[string]string
+	clientStmts         map[string]PreparedDef
+	clientPortals       map[string]string
+	currentBackend      *BackendConn
+	txStatus            byte
+	inTxCounted         bool
+	txStartedAt         time.Time
+	sessionPinned       bool
+	backendInFlight     bool
+	sessionWriteLSN     uint64
+	sessionDirtyWrite   bool
+	txHasDDL            bool
+	txHasWrites         bool
+	implicitTxHasWrites bool
+	bufTracker          *SessionBufferTracker
+	touchActivity       func()
+	queryCPUStartUs     uint64
 }
 
 func (st *clientSessionState) beginQueryContext() (context.Context, func()) {
@@ -177,6 +181,7 @@ type TenantPool struct {
 	port           int
 	appPassword    string
 	suspended      bool
+	fencingEpoch   int64
 	idlePool       []*BackendConn
 	readHost       string
 	readSockDir    string
@@ -196,19 +201,22 @@ type TenantPool struct {
 	semCond        *sync.Cond
 	activeBackends int
 
-	stmtSeq              atomic.Uint64
-	clientSeq            atomic.Uint64
-	pinnedClients        atomic.Int64
-	activeTxCount        atomic.Int64
-	draining             atomic.Bool
-	manager              *PoolManager
-	readEngineLSN        atomic.Uint64
-	readEngineHealthy    atomic.Bool
-	readConsecFails      atomic.Int32
-	readBreakerOpenUntil atomic.Int64
-	readProbeInFlight    atomic.Bool
-	poolDDLLSN           atomic.Uint64
-	poolDDLDirty         atomic.Bool
+	stmtSeq                 atomic.Uint64
+	clientSeq               atomic.Uint64
+	pinnedClients           atomic.Int64
+	activeTxCount           atomic.Int64
+	draining                atomic.Bool
+	manager                 *PoolManager
+	readEngineLSN           atomic.Uint64
+	readEngineHealthy       atomic.Bool
+	readConsecFails         atomic.Int32
+	readBreakerOpenUntil    atomic.Int64
+	readProbeInFlight       atomic.Bool
+	poolDDLLSN              atomic.Uint64
+	poolDDLDirty            atomic.Bool
+	tenantRAWEnabled        atomic.Bool
+	singleGatewayWriteOwner atomic.Bool
+	watermark               *tenantWatermarkTracker
 }
 
 func NewTenantPool(tenantID, host, sockDir string, port int, appPassword string, maxBackends, idleTimeoutSec int) *TenantPool {
@@ -230,11 +238,78 @@ func NewTenantPool(tenantID, host, sockDir string, port int, appPassword string,
 		appPassword:        appPassword,
 		sessionBufMaxBytes: 8 * 1024 * 1024,
 		sessionBufMaxMsgs:  4096,
+		watermark:          newTenantWatermarkTracker(""),
 	}
 	p.idleTimeoutSec.Store(int64(idleTimeoutSec))
 	p.readEngineHealthy.Store(true)
+	p.singleGatewayWriteOwner.Store(true)
 	p.semCond = sync.NewCond(&p.semMu)
 	return p
+}
+
+// SetTenantReadAfterWrite enables or disables opt-in tenant-level read-after-write routing.
+func (p *TenantPool) SetTenantReadAfterWrite(enabled bool) {
+	p.tenantRAWEnabled.Store(enabled)
+}
+
+// TenantReadAfterWriteEnabled reports whether tenant-level read-after-write routing is enabled.
+func (p *TenantPool) TenantReadAfterWriteEnabled() bool {
+	return p.tenantRAWEnabled.Load()
+}
+
+// SetSingleGatewayWriteOwnership marks whether this Gateway is the sole writer owner for the tenant.
+func (p *TenantPool) SetSingleGatewayWriteOwnership(owned bool) {
+	p.singleGatewayWriteOwner.Store(owned)
+}
+
+// SetGeneration updates the tenant's active database generation, resetting the watermark if changed.
+func (p *TenantPool) SetGeneration(gen string) {
+	if p.watermark != nil {
+		p.watermark.SetGeneration(gen)
+	}
+}
+
+// Generation returns the tenant's currently tracked database generation.
+func (p *TenantPool) Generation() string {
+	if p.watermark == nil {
+		return ""
+	}
+	return p.watermark.Generation()
+}
+
+// UpdateGenerationAndEpoch updates the tenant's generation and fencing epoch,
+// conservatively resetting the watermark to unknown on any change.
+func (p *TenantPool) UpdateGenerationAndEpoch(gen string, fencingEpoch int64) {
+	if gen != "" && p.watermark != nil {
+		p.watermark.SetGeneration(gen)
+	}
+	if fencingEpoch > 0 {
+		p.mu.Lock()
+		changed := p.fencingEpoch != 0 && p.fencingEpoch != fencingEpoch
+		p.fencingEpoch = fencingEpoch
+		p.mu.Unlock()
+		if changed && p.watermark != nil {
+			p.watermark.ResetUnknown()
+		}
+	}
+}
+
+// WatermarkSnapshot returns a point-in-time snapshot of the tenant's watermark state.
+func (p *TenantPool) WatermarkSnapshot() TenantWatermarkSnapshot {
+	if p.watermark == nil {
+		return TenantWatermarkSnapshot{}
+	}
+	return p.watermark.Snapshot()
+}
+
+func (p *TenantPool) canUseStrictReadEngine() bool {
+	if !p.singleGatewayWriteOwner.Load() {
+		return false
+	}
+	if p.manager != nil && p.manager.peerCount.Load() > 1 {
+		return false
+	}
+	return true
 }
 
 func (p *TenantPool) recordReadEngineSuccess() {
@@ -344,15 +419,19 @@ func (p *TenantPool) SetMeteringLogger(m *MeteringLogger) {
 }
 
 func (p *TenantPool) UpdateEndpoint(host, sockDir string, port int, appPassword string) {
+	resetWatermark := false
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if appPassword != "" {
 		p.appPassword = appPassword
 	}
 	if port > 0 {
+		if p.suspended {
+			resetWatermark = true
+		}
 		p.suspended = false
 		p.draining.Store(false)
 		if p.host != host || p.port != port || p.sockDir != sockDir {
+			resetWatermark = true
 			for _, b := range p.idlePool {
 				if b != nil {
 					b.Close()
@@ -363,6 +442,10 @@ func (p *TenantPool) UpdateEndpoint(host, sockDir string, port int, appPassword 
 			p.sockDir = sockDir
 			p.port = port
 		}
+	}
+	p.mu.Unlock()
+	if resetWatermark && p.watermark != nil {
+		p.watermark.ResetUnknown()
 	}
 }
 
@@ -755,7 +838,13 @@ func (p *TenantPool) ensureBackend(ctx context.Context, st *clientSessionState) 
 	return poolWaitUs, true
 }
 
+type commitBoundaryHook func(b *BackendConn, txStatus byte, hadErr bool, sawCommitTag bool, sawRollbackTag bool)
+
 func (p *TenantPool) executeSimpleAndRelay(ctx context.Context, st *clientSessionState, wireMsg []byte, bytesIn uint64, qStart time.Time, queryType string) (hadErr bool, ioOK bool, ok bool) {
+	return p.executeSimpleAndRelayWithCommitHook(ctx, st, wireMsg, bytesIn, qStart, queryType, false, nil)
+}
+
+func (p *TenantPool) executeSimpleAndRelayWithCommitHook(ctx context.Context, st *clientSessionState, wireMsg []byte, bytesIn uint64, qStart time.Time, queryType string, holdCommitBoundary bool, onCommitBoundary commitBoundaryHook) (hadErr bool, ioOK bool, ok bool) {
 	ioOK = true
 	poolWaitUs, acquired := p.ensureBackend(ctx, st)
 	if !acquired {
@@ -781,7 +870,7 @@ func (p *TenantPool) executeSimpleAndRelay(ctx context.Context, st *clientSessio
 		p.releaseCurrent(st, true)
 		return false, false, false
 	}
-	rstats, txStatus, hadErr, relayOK := relayUntilReady(st.currentBackend, st.client)
+	rstats, txStatus, hadErr, relayOK := relayUntilReadyWithHook(st.currentBackend, st.client, holdCommitBoundary, onCommitBoundary)
 	if !relayOK {
 		p.releaseCurrent(st, true)
 		return false, false, false
@@ -908,7 +997,27 @@ func (p *TenantPool) recordPrimaryWriteState(st *clientSessionState, targetB *Ba
 	}
 }
 
+func (p *TenantPool) ensureReadBackendWatermark(rb *BackendConn, wantWatermark string) bool {
+	if rb == nil {
+		return false
+	}
+	if rb.ReadWatermark == wantWatermark {
+		return true
+	}
+	sql := fmt.Sprintf("SET air.read_watermark = '%s'", escapeSQLSingleQuote(wantWatermark))
+	if !execSimpleBackend(rb, sql) {
+		return false
+	}
+	rb.ReadWatermark = wantWatermark
+	return true
+}
+
 func (p *TenantPool) tryExecuteOnReadEngine(ctx context.Context, st *clientSessionState, wireMsg []byte, bytesIn uint64, qStart time.Time, queryType string) (executed bool, ioOK bool) {
+	executed, ioOK, _ = p.tryExecuteOnReadEngineWithWatermark(ctx, st, wireMsg, bytesIn, qStart, queryType, "", 0)
+	return executed, ioOK
+}
+
+func (p *TenantPool) tryExecuteOnReadEngineWithWatermark(ctx context.Context, st *clientSessionState, wireMsg []byte, bytesIn uint64, qStart time.Time, queryType string, reqGen string, reqMinLSN uint64) (executed bool, ioOK bool, snapshotBehind bool) {
 	ioOK = true
 	reStart := time.Now()
 	if st.metrics != nil {
@@ -926,39 +1035,40 @@ func (p *TenantPool) tryExecuteOnReadEngine(ctx context.Context, st *clientSessi
 			st.metrics.RecordReadBreakerTrip()
 		}
 		if ctx.Err() != nil {
-			return true, false
+			return true, false, false
 		}
 		if p.isSuspended() {
 			log.Printf("[air-gateway] read-engine acquire failed tenant=%s err=%v (tenant suspended; not waking primary for read query)", p.tenantID, err)
 			if _, werr := st.client.Write(BuildErrorResponse("ERROR", "57P03", "read engine unavailable while database is suspended")); werr != nil {
-				return true, false
+				return true, false, false
 			}
 			if _, werr := st.client.Write(BuildReadyForQuery(st.txStatus)); werr != nil {
-				return true, false
+				return true, false, false
 			}
 			p.recordQueryMetrics(st, qStart, poolWaitUs, bytesIn, relayStats{}, true, 1, queryType)
-			return true, true
+			return true, true, false
 		}
 		log.Printf("[air-gateway] read-engine acquire failed tenant=%s err=%v (falling back to primary)", p.tenantID, err)
-		return false, true
+		return false, true, false
 	}
 	p.recordReadEngineSuccess()
-	if !p.ensureSessionAndStmts(rb, st) {
+	wantWatermark := formatReadWatermark(reqGen, reqMinLSN)
+	if !p.ensureSessionAndStmts(rb, st) || !p.ensureReadBackendWatermark(rb, wantWatermark) {
 		p.releaseReadBackend(rb, true)
 		if p.recordReadEngineFailure() && st.metrics != nil {
 			st.metrics.RecordReadBreakerTrip()
 		}
 		if p.isSuspended() {
 			if _, werr := st.client.Write(BuildErrorResponse("ERROR", "57P03", "read engine session init failed while database is suspended")); werr != nil {
-				return true, false
+				return true, false, false
 			}
 			if _, werr := st.client.Write(BuildReadyForQuery(st.txStatus)); werr != nil {
-				return true, false
+				return true, false, false
 			}
 			p.recordQueryMetrics(st, qStart, poolWaitUs, bytesIn, relayStats{}, true, 1, queryType)
-			return true, true
+			return true, true, false
 		}
-		return false, true
+		return false, true, false
 	}
 	p.mu.Lock()
 	rhost, rsock, rport := p.readHost, p.readSockDir, p.readPort
@@ -987,48 +1097,52 @@ func (p *TenantPool) tryExecuteOnReadEngine(ctx context.Context, st *clientSessi
 	if _, err := rb.Conn.Write(wireMsg); err != nil {
 		p.releaseReadBackend(rb, true)
 		if ctx.Err() != nil {
-			return true, false
+			return true, false, false
 		}
 		if p.isSuspended() {
 			if _, werr := st.client.Write(BuildErrorResponse("ERROR", "57P03", "read engine write failed while database is suspended")); werr != nil {
-				return true, false
+				return true, false, false
 			}
 			if _, werr := st.client.Write(BuildReadyForQuery(st.txStatus)); werr != nil {
-				return true, false
+				return true, false, false
 			}
 			p.recordQueryMetrics(st, qStart, poolWaitUs, bytesIn, relayStats{}, true, 1, queryType)
-			return true, true
+			return true, true, false
 		}
-		return false, true
+		return false, true, false
 	}
 	firstT, firstBody, err := ReadPGPacket(rb.Conn)
 	if err != nil {
 		p.releaseReadBackend(rb, true)
 		if ctx.Err() != nil {
-			return true, false
+			return true, false, false
 		}
 		if p.isSuspended() {
 			if _, werr := st.client.Write(BuildErrorResponse("ERROR", "57P03", "read engine read failed while database is suspended")); werr != nil {
-				return true, false
+				return true, false, false
 			}
 			if _, werr := st.client.Write(BuildReadyForQuery(st.txStatus)); werr != nil {
-				return true, false
+				return true, false, false
 			}
 			p.recordQueryMetrics(st, qStart, poolWaitUs, bytesIn, relayStats{}, true, 1, queryType)
-			return true, true
+			return true, true, false
 		}
-		return false, true
+		return false, true, false
 	}
-	if firstT == 'E' && !p.isSuspended() {
-		log.Printf("[air-gateway] read-engine returned error for tenant=%s (falling back to primary)", p.tenantID)
-		// ReadEngine cannot serve this query (e.g. TOAST, MultiXact, unsupported type/SQL).
-		// Drain until ReadyForQuery ('Z') and safely fall back to PostgreSQL primary.
+	if firstT == 'E' && (!p.isSuspended() || isSnapshotBehindError(firstBody)) {
+		behind := isSnapshotBehindError(firstBody)
+		if !behind {
+			log.Printf("[air-gateway] read-engine returned error for tenant=%s (falling back to primary)", p.tenantID)
+		}
+		// ReadEngine cannot serve this query (snapshot behind watermark or unsupported SQL).
+		// Drain until ReadyForQuery ('Z') and safely fall back to PostgreSQL primary before
+		// sending any bytes to the client.
 		txStatus := byte('I')
 		for {
 			t, b, rerr := ReadPGPacket(rb.Conn)
 			if rerr != nil {
 				p.releaseReadBackend(rb, true)
-				return false, true
+				return false, true, behind
 			}
 			if t == 'Z' {
 				if len(b) > 0 {
@@ -1038,11 +1152,11 @@ func (p *TenantPool) tryExecuteOnReadEngine(ctx context.Context, st *clientSessi
 			}
 		}
 		p.releaseReadBackend(rb, txStatus != 'I')
-		return false, true
+		return false, true, behind
 	}
 	if _, err := st.client.Write(BuildPGMessage(firstT, firstBody)); err != nil {
 		p.releaseReadBackend(rb, true)
-		return false, false
+		return false, false, false
 	}
 	var rstats relayStats
 	var txStatus byte = 'I'
@@ -1056,7 +1170,7 @@ func (p *TenantPool) tryExecuteOnReadEngine(ctx context.Context, st *clientSessi
 		rstats, txStatus, hadErr, relayOK = relayUntilReady(rb, st.client)
 		if !relayOK {
 			p.releaseReadBackend(rb, true)
-			return false, false
+			return false, false, false
 		}
 	}
 	rstats.bytesOut += uint64(5 + len(firstBody))
@@ -1067,7 +1181,7 @@ func (p *TenantPool) tryExecuteOnReadEngine(ctx context.Context, st *clientSessi
 	st.txStatus = txStatus
 	p.releaseReadBackend(rb, hadErr || st.txStatus != 'I')
 	p.recordQueryMetrics(st, qStart, poolWaitUs, bytesIn, rstats, hadErr, 1, queryType)
-	return true, true
+	return true, true, false
 }
 
 func (p *TenantPool) handleSimpleQuery(st *clientSessionState, mbody []byte) bool {
@@ -1174,28 +1288,64 @@ func (p *TenantPool) handleSimpleQuery(st *clientSessionState, mbody []byte) boo
 		isSusp := p.suspended
 		p.mu.Unlock()
 
+		strictRAW := p.tenantRAWEnabled.Load()
 		routedToRead := false
 		if !isExecStmt && !st.sessionPinned && st.txStatus == 'I' && st.currentBackend == nil && rport > 0 {
-			wantRead := ClassifySQLForRouting(trimmed).Target == RouteTargetReadEngine
-			rlsn, minWriteLSN, readHealthy := p.syncReadEngineForQuery(qctx, st, isSusp, wantRead)
-			rctx := SessionRouteContext{
-				SessionPinned:     st.sessionPinned,
-				InTransaction:     st.txStatus != 'I',
-				ReadEngineHealthy: readHealthy,
-				SessionWriteLSN:   minWriteLSN,
-				ReadEngineLSN:     rlsn,
-			}
-			rdec := RouteQuery(trimmed, rctx, &p.routingMetrics)
-			if rdec.Target == RouteTargetReadEngine {
-				execOK, ioOK := p.tryExecuteOnReadEngine(qctx, st, BuildPGMessage('Q', outBody), bytesIn, qStart, queryType)
-				if !ioOK {
-					return false
+			if strictRAW {
+				if ClassifySQLForRouting(trimmed).Target == RouteTargetReadEngine {
+					if p.canUseStrictReadEngine() {
+						reqGen, reqMinLSN, canUse := p.watermark.ReadRequirement()
+						allowed, isProbe := p.canAttemptReadEngine()
+						if canUse && allowed {
+							execOK, ioOK, behind := p.tryExecuteOnReadEngineWithWatermark(qctx, st, BuildPGMessage('Q', outBody), bytesIn, qStart, queryType, reqGen, reqMinLSN)
+							if !ioOK {
+								return false
+							}
+							routedToRead = execOK
+							if routedToRead {
+								p.routingMetrics.ReadRouted.Add(1)
+							} else if behind {
+								p.routingMetrics.FallbacksToWrite.Add(1)
+							} else {
+								RecordReadFallback(&p.routingMetrics)
+								if st.metrics != nil {
+									st.metrics.RecordReadEngineFallback()
+								}
+							}
+						} else {
+							if isProbe {
+								p.readProbeInFlight.Store(false)
+							}
+							p.routingMetrics.FallbacksToWrite.Add(1)
+						}
+					} else {
+						p.routingMetrics.FallbacksToWrite.Add(1)
+					}
+				} else {
+					p.routingMetrics.WriteRouted.Add(1)
 				}
-				routedToRead = execOK
-				if !routedToRead {
-					RecordReadFallback(&p.routingMetrics)
-					if st.metrics != nil {
-						st.metrics.RecordReadEngineFallback()
+			} else {
+				wantRead := ClassifySQLForRouting(trimmed).Target == RouteTargetReadEngine
+				rlsn, minWriteLSN, readHealthy := p.syncReadEngineForQuery(qctx, st, isSusp, wantRead)
+				rctx := SessionRouteContext{
+					SessionPinned:     st.sessionPinned,
+					InTransaction:     st.txStatus != 'I',
+					ReadEngineHealthy: readHealthy,
+					SessionWriteLSN:   minWriteLSN,
+					ReadEngineLSN:     rlsn,
+				}
+				rdec := RouteQuery(trimmed, rctx, &p.routingMetrics)
+				if rdec.Target == RouteTargetReadEngine {
+					execOK, ioOK := p.tryExecuteOnReadEngine(qctx, st, BuildPGMessage('Q', outBody), bytesIn, qStart, queryType)
+					if !ioOK {
+						return false
+					}
+					routedToRead = execOK
+					if !routedToRead {
+						RecordReadFallback(&p.routingMetrics)
+						if st.metrics != nil {
+							st.metrics.RecordReadEngineFallback()
+						}
 					}
 				}
 			}
@@ -1213,14 +1363,62 @@ func (p *TenantPool) handleSimpleQuery(st *clientSessionState, mbody []byte) boo
 					return true
 				}
 			}
-			hadErr, ioOK, ok := p.executeSimpleAndRelay(qctx, st, BuildPGMessage('Q', outBody), bytesIn, qStart, queryType)
+
+			var tok writeToken
+			var mayCommitWrite, nextTxHasWrites bool
+			var hasDDL bool
+			var baselineGenSeq uint64
+			if strictRAW {
+				mayCommitWrite, nextTxHasWrites = analyzeSimpleSQLForRAW(trimmed, st.txStatus != 'I', st.txHasWrites, st.clientStmts)
+				hasDDL = ClassifyWriteRequest(trimmed, false) == WriteClassDDLAdmin
+				if mayCommitWrite {
+					tok = p.watermark.BeginWrite()
+				} else {
+					baselineGenSeq = p.watermark.GenSeq()
+				}
+			}
+
+			var onCommit commitBoundaryHook
+			if strictRAW && tok.active {
+				onCommit = func(b *BackendConn, txStatus byte, hadErr bool, sawCommitTag bool, sawRollbackTag bool) {
+					p.finalizeCommitBoundary(st, b, &tok, hasDDL || st.txHasDDL, txStatus, hadErr, sawCommitTag, sawRollbackTag)
+				}
+			}
+			hadErr, ioOK, ok := p.executeSimpleAndRelayWithCommitHook(qctx, st, BuildPGMessage('Q', outBody), bytesIn, qStart, queryType, strictRAW && tok.active, onCommit)
 			if permit != nil {
 				permit.Release(hadErr || !ok)
 			}
 			if !ok {
+				if strictRAW && tok.active {
+					if ioOK {
+						// Failed before forwarding to primary (e.g. ensureBackend error).
+						p.watermark.AbortWrite(&tok)
+					} else {
+						// Disconnect or I/O error while write/commit was in flight.
+						p.watermark.MarkUncertain(&tok)
+					}
+				}
 				return ioOK
 			}
-			if rport > 0 && !hadErr && st.currentBackend != nil {
+			if strictRAW {
+				if tok.active {
+					p.watermark.MarkUncertain(&tok)
+				}
+				if st.txStatus == 'I' {
+					st.txHasWrites = false
+					st.txHasDDL = false
+				} else if !hadErr {
+					st.txHasWrites = nextTxHasWrites
+					if hasDDL {
+						st.txHasDDL = true
+					}
+				}
+				if !mayCommitWrite && !hadErr && st.txStatus == 'I' && st.currentBackend != nil && !p.watermark.IsKnown() && !p.watermark.IsUncertain() {
+					if wlsn, lok := queryLSNBackend(st.currentBackend, "SELECT pg_current_wal_lsn()::text"); lok && wlsn > 0 {
+						p.watermark.ObservePrimaryBaseline(baselineGenSeq, wlsn)
+					}
+				}
+			} else if rport > 0 && !hadErr && st.currentBackend != nil {
 				hasWrite := ClassifySQLForRouting(trimmed).Target == RouteTargetWriteEngine
 				hasDDL := ClassifyWriteRequest(trimmed, false) == WriteClassDDLAdmin
 				p.recordPrimaryWriteState(st, st.currentBackend, hasWrite, hasDDL)
@@ -1232,6 +1430,31 @@ func (p *TenantPool) handleSimpleQuery(st *clientSessionState, mbody []byte) boo
 		p.releaseCurrent(st, false)
 	}
 	return true
+}
+
+func (p *TenantPool) finalizeCommitBoundary(st *clientSessionState, b *BackendConn, tok *writeToken, hasDDL bool, txStatus byte, hadErr bool, sawCommitTag bool, sawRollbackTag bool) {
+	if tok == nil || !tok.active {
+		return
+	}
+	if (hadErr && !sawCommitTag) || (sawRollbackTag && !sawCommitTag && txStatus == 'I') {
+		p.watermark.AbortWrite(tok)
+		return
+	}
+	if b != nil && (txStatus == 'I' || txStatus == 'T') {
+		if wlsn, ok := queryLSNBackend(b, "SELECT pg_current_wal_lsn()::text"); ok && wlsn > 0 {
+			p.watermark.CompleteCommit(tok, wlsn)
+			if wlsn > st.sessionWriteLSN {
+				st.sessionWriteLSN = wlsn
+			}
+			st.sessionDirtyWrite = false
+			if hasDDL {
+				p.advancePoolDDLLSN(wlsn)
+				p.poolDDLDirty.Store(false)
+			}
+			return
+		}
+	}
+	p.watermark.MarkUncertain(tok)
 }
 
 type extMsg struct {
@@ -1247,23 +1470,39 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 	*extBatch = append(*extBatch, extMsg{msgType: terminatorType, body: terminatorBody})
 	var bytesIn, execCount uint64
 	var batchSQLs []string
+	var execSQLs []string
+	batchParsed := make(map[string]string)
+	batchPortals := make(map[string]string)
 	for _, m := range *extBatch {
 		bytesIn += uint64(5 + len(m.body))
 		switch m.msgType {
-		case 'E':
-			execCount++
 		case 'P':
 			off := 0
-			_ = ReadCStr(m.body, &off)
+			sname := ReadCStr(m.body, &off)
 			if pq := ReadCStr(m.body, &off); pq != "" {
 				batchSQLs = append(batchSQLs, pq)
+				batchParsed[sname] = pq
 			}
 		case 'B':
 			off := 0
-			_ = ReadCStr(m.body, &off)
+			pname := ReadCStr(m.body, &off)
 			sname := ReadCStr(m.body, &off)
-			if def, ok := st.clientStmts[sname]; ok && def.Query != "" {
+			if pq, ok := batchParsed[sname]; ok && pq != "" {
+				batchPortals[pname] = pq
+			} else if def, ok := st.clientStmts[sname]; ok && def.Query != "" {
 				batchSQLs = append(batchSQLs, def.Query)
+				batchPortals[pname] = def.Query
+			}
+		case 'E':
+			execCount++
+			off := 0
+			pname := ReadCStr(m.body, &off)
+			if pq, ok := batchPortals[pname]; ok && pq != "" {
+				execSQLs = append(execSQLs, pq)
+			} else if st.clientPortals != nil {
+				if pq, ok := st.clientPortals[pname]; ok && pq != "" {
+					execSQLs = append(execSQLs, pq)
+				}
 			}
 		}
 	}
@@ -1280,66 +1519,128 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 	isSusp := p.suspended
 	p.mu.Unlock()
 
+	strictRAW := p.tenantRAWEnabled.Load()
 	batchHasWrite := false
 	batchHasDDL := false
 	tryReadEngine := rport > 0 && terminatorType == 'S' && !st.sessionPinned && st.txStatus == 'I' && st.currentBackend == nil
 	sawRoutable := false
+	var strictReqGen string
+	var strictReqMinLSN uint64
 	if rport > 0 {
-		rlsn, minWriteLSN, readHealthy := p.syncReadEngineForQuery(qctx, st, isSusp, tryReadEngine)
-		rctx := SessionRouteContext{
-			SessionPinned:     st.sessionPinned,
-			InTransaction:     st.txStatus != 'I',
-			ReadEngineHealthy: readHealthy,
-			SessionWriteLSN:   minWriteLSN,
-			ReadEngineLSN:     rlsn,
-		}
-		for _, m := range *extBatch {
-			switch m.msgType {
-			case 'P':
-				off := 0
-				_ = ReadCStr(m.body, &off)
-				pq := ReadCStr(m.body, &off)
-				if IsSessionPinningSQL(pq) {
-					tryReadEngine = false
-				}
-				if ClassifyWriteRequest(pq, false) == WriteClassDDLAdmin {
-					batchHasDDL = true
-				}
-				if ClassifySQLForRouting(pq).Target == RouteTargetWriteEngine {
-					batchHasWrite = true
-					tryReadEngine = false
-				} else if tryReadEngine {
-					sawRoutable = true
-					if RouteQuery(pq, rctx, &p.routingMetrics).Target != RouteTargetReadEngine {
+		if strictRAW {
+			for _, m := range *extBatch {
+				switch m.msgType {
+				case 'P':
+					off := 0
+					_ = ReadCStr(m.body, &off)
+					pq := ReadCStr(m.body, &off)
+					if IsSessionPinningSQL(pq) {
 						tryReadEngine = false
 					}
-				}
-			case 'B':
-				off := 0
-				_ = ReadCStr(m.body, &off)
-				sname := ReadCStr(m.body, &off)
-				if def, ok := st.clientStmts[sname]; ok {
-					if ClassifyWriteRequest(def.Query, false) == WriteClassDDLAdmin {
+					if ClassifyWriteRequest(pq, false) == WriteClassDDLAdmin {
 						batchHasDDL = true
 					}
-					if ClassifySQLForRouting(def.Query).Target == RouteTargetWriteEngine {
+					if ClassifySQLForRouting(pq).Target == RouteTargetWriteEngine {
 						batchHasWrite = true
 						tryReadEngine = false
 					} else if tryReadEngine {
 						sawRoutable = true
-						if RouteQuery(def.Query, rctx, &p.routingMetrics).Target != RouteTargetReadEngine {
+					}
+				case 'B':
+					off := 0
+					_ = ReadCStr(m.body, &off)
+					sname := ReadCStr(m.body, &off)
+					if def, ok := st.clientStmts[sname]; ok {
+						if ClassifyWriteRequest(def.Query, false) == WriteClassDDLAdmin {
+							batchHasDDL = true
+						}
+						if ClassifySQLForRouting(def.Query).Target == RouteTargetWriteEngine {
+							batchHasWrite = true
 							tryReadEngine = false
+						} else if tryReadEngine {
+							sawRoutable = true
 						}
 					}
 				}
 			}
-		}
-		if !sawRoutable {
-			tryReadEngine = false
+			if !sawRoutable {
+				tryReadEngine = false
+			}
+			if tryReadEngine {
+				if !p.canUseStrictReadEngine() {
+					tryReadEngine = false
+					p.routingMetrics.FallbacksToWrite.Add(1)
+				} else {
+					var canUse bool
+					strictReqGen, strictReqMinLSN, canUse = p.watermark.ReadRequirement()
+					allowed, isProbe := p.canAttemptReadEngine()
+					if !canUse || !allowed {
+						if isProbe {
+							p.readProbeInFlight.Store(false)
+						}
+						tryReadEngine = false
+						p.routingMetrics.FallbacksToWrite.Add(1)
+					}
+				}
+			}
+		} else {
+			rlsn, minWriteLSN, readHealthy := p.syncReadEngineForQuery(qctx, st, isSusp, tryReadEngine)
+			rctx := SessionRouteContext{
+				SessionPinned:     st.sessionPinned,
+				InTransaction:     st.txStatus != 'I',
+				ReadEngineHealthy: readHealthy,
+				SessionWriteLSN:   minWriteLSN,
+				ReadEngineLSN:     rlsn,
+			}
+			for _, m := range *extBatch {
+				switch m.msgType {
+				case 'P':
+					off := 0
+					_ = ReadCStr(m.body, &off)
+					pq := ReadCStr(m.body, &off)
+					if IsSessionPinningSQL(pq) {
+						tryReadEngine = false
+					}
+					if ClassifyWriteRequest(pq, false) == WriteClassDDLAdmin {
+						batchHasDDL = true
+					}
+					if ClassifySQLForRouting(pq).Target == RouteTargetWriteEngine {
+						batchHasWrite = true
+						tryReadEngine = false
+					} else if tryReadEngine {
+						sawRoutable = true
+						if RouteQuery(pq, rctx, &p.routingMetrics).Target != RouteTargetReadEngine {
+							tryReadEngine = false
+						}
+					}
+				case 'B':
+					off := 0
+					_ = ReadCStr(m.body, &off)
+					sname := ReadCStr(m.body, &off)
+					if def, ok := st.clientStmts[sname]; ok {
+						if ClassifyWriteRequest(def.Query, false) == WriteClassDDLAdmin {
+							batchHasDDL = true
+						}
+						if ClassifySQLForRouting(def.Query).Target == RouteTargetWriteEngine {
+							batchHasWrite = true
+							tryReadEngine = false
+						} else if tryReadEngine {
+							sawRoutable = true
+							if RouteQuery(def.Query, rctx, &p.routingMetrics).Target != RouteTargetReadEngine {
+								tryReadEngine = false
+							}
+						}
+					}
+				}
+			}
+			if !sawRoutable {
+				tryReadEngine = false
+			}
 		}
 	}
 
-	runBatchOnBackend := func(targetB *BackendConn, isReadBackend bool, waitUs uint64) int {
+	var batchHadErr bool
+	runBatchOnBackend := func(targetB *BackendConn, isReadBackend bool, waitUs uint64, holdCommit bool, onCommit commitBoundaryHook) int {
 		type undoParse struct {
 			cname   string
 			gname   string
@@ -1431,10 +1732,23 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 				targetB.PreparedStmts[gname] = struct{}{}
 				bb = rewritten
 			case 'B':
+				off := 0
+				pname := ReadCStr(bb, &off)
+				sname := ReadCStr(bb, &off)
+				if st.clientPortals != nil {
+					if def, ok := st.clientStmts[sname]; ok {
+						st.clientPortals[pname] = def.Query
+					}
+				}
 				bb = RewriteBindBody(bb, st.clientStmts)
 			case 'D':
 				bb, _ = RewriteNamedOpBody(bb, st.clientStmts, false)
 			case 'C':
+				if len(bb) > 0 && bb[0] == 'P' && st.clientPortals != nil {
+					off := 1
+					pname := ReadCStr(bb, &off)
+					delete(st.clientPortals, pname)
+				}
 				var erased string
 				bb, erased = RewriteNamedOpBody(bb, st.clientStmts, true)
 				if erased != "" {
@@ -1456,9 +1770,9 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 		}
 
 		if terminatorType == 'S' {
-			if isReadBackend && !isSusp {
+			if isReadBackend && (!isSusp || strictRAW) {
 				const readFallbackBufferCap = 1 << 20 // 1 MiB bounded pre-stream fallback buffer
-				rstats, txStatus, hadErr, streamStarted, clientOK := relayReadBackendBatch(targetB.Conn, st.client, readFallbackBufferCap)
+				rstats, txStatus, hadErr, streamStarted, snapshotBehind, clientOK := relayReadBackendBatchWithStatus(targetB.Conn, st.client, readFallbackBufferCap)
 				if !clientOK {
 					rollbackParses()
 					return -1
@@ -1466,6 +1780,12 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 				if hadErr && !streamStarted {
 					// Zero bytes sent to client -> safe to fall back to PostgreSQL.
 					rollbackParses()
+					if snapshotBehind {
+						return 2
+					}
+					if isSusp {
+						return -2
+					}
 					return 0
 				}
 				if hadErr {
@@ -1477,25 +1797,27 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 				p.recordQueryMetrics(st, qStart, waitUs, bytesIn, rstats, hadErr, execCount, batchQueryType)
 				return 1
 			}
-			rstats, txStatus, hadErr, ok := relayUntilReady(targetB, st.client)
+			rstats, txStatus, hadErr, ok := relayUntilReadyWithHook(targetB, st.client, holdCommit, onCommit)
 			if !ok {
 				return -1
 			}
+			batchHadErr = hadErr
 			st.txStatus = txStatus
 			if hadErr {
 				rollbackParses()
 			}
 			p.recordQueryMetrics(st, qStart, waitUs, bytesIn, rstats, hadErr, execCount, batchQueryType)
-			if !isReadBackend && rport > 0 && !hadErr {
+			if !strictRAW && !isReadBackend && rport > 0 && !hadErr {
 				p.recordPrimaryWriteState(st, targetB, batchHasWrite, batchHasDDL)
 			}
 			return 1
 		}
 
-		rstats, hadErr, ok := relayFlushBatch(targetB, st.client, preparedMsgs)
+		rstats, hadErr, ok := relayFlushBatchWithHook(targetB, st.client, preparedMsgs, holdCommit, onCommit)
 		if !ok {
 			return -1
 		}
+		batchHadErr = hadErr
 		if hadErr {
 			rollbackParses()
 		}
@@ -1522,10 +1844,15 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 		}
 		waitStart := time.Now()
 		rb, err := p.acquireReadBackend(qctx, st.clientID)
+		snapshotBehindFallback := false
 		if err == nil && rb != nil {
 			rwaitUs := uint64(time.Since(waitStart).Microseconds())
 			p.recordReadEngineSuccess()
-			if p.ensureSessionAndStmts(rb, st) {
+			wantWatermark := ""
+			if strictRAW {
+				wantWatermark = formatReadWatermark(strictReqGen, strictReqMinLSN)
+			}
+			if p.ensureSessionAndStmts(rb, st) && p.ensureReadBackendWatermark(rb, wantWatermark) {
 				p.mu.Lock()
 				rhost, rsock, rport := p.readHost, p.readSockDir, p.readPort
 				p.mu.Unlock()
@@ -1538,32 +1865,50 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 					sendBackendCancel(rhost, rsock, rport, rb.BackendPID, rb.BackendSecret, p.readTLS)
 					_ = rb.Conn.Close()
 				})
-				rc := runBatchOnBackend(rb, true, rwaitUs)
+				rc := runBatchOnBackend(rb, true, rwaitUs, false, nil)
 				stopWatch()
 				if st.metrics != nil {
 					st.metrics.DecReadEngineInFlight()
 					st.metrics.RecordReadEngineRequest(time.Since(reStart))
 				}
 				if rc == 1 {
+					if strictRAW {
+						p.routingMetrics.ReadRouted.Add(1)
+					}
 					resetExtBatch()
+					if st.clientPortals != nil {
+						clear(st.clientPortals)
+					}
 					p.releaseReadBackend(rb, st.txStatus != 'I')
 					return true
 				}
-				if rc == -1 || qctx.Err() != nil {
+				if rc == 2 {
+					// Read Engine is healthy, but its snapshot is behind the required watermark.
+					// Keep the read backend pooled and do not trip the read circuit breaker.
+					snapshotBehindFallback = true
+					p.releaseReadBackend(rb, false)
+				} else if rc == -1 || qctx.Err() != nil {
 					resetExtBatch()
 					p.releaseReadBackend(rb, true)
 					if p.recordReadEngineFailure() && st.metrics != nil {
 						st.metrics.RecordReadBreakerTrip()
 					}
 					return false
+				} else {
+					p.releaseReadBackend(rb, true)
+					if p.recordReadEngineFailure() && st.metrics != nil {
+						st.metrics.RecordReadBreakerTrip()
+					}
 				}
-			} else if st.metrics != nil {
-				st.metrics.DecReadEngineInFlight()
-				st.metrics.RecordReadEngineRequest(time.Since(reStart))
-			}
-			p.releaseReadBackend(rb, true)
-			if p.recordReadEngineFailure() && st.metrics != nil {
-				st.metrics.RecordReadBreakerTrip()
+			} else {
+				if st.metrics != nil {
+					st.metrics.DecReadEngineInFlight()
+					st.metrics.RecordReadEngineRequest(time.Since(reStart))
+				}
+				p.releaseReadBackend(rb, true)
+				if p.recordReadEngineFailure() && st.metrics != nil {
+					st.metrics.RecordReadBreakerTrip()
+				}
 			}
 		} else {
 			if st.metrics != nil {
@@ -1578,7 +1923,7 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 				return false
 			}
 		}
-		if isSusp {
+		if isSusp && !snapshotBehindFallback {
 			resetExtBatch()
 			if _, werr := st.client.Write(BuildErrorResponse("ERROR", "57P03", "read engine unavailable while database is suspended")); werr != nil {
 				return false
@@ -1589,9 +1934,13 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 			p.recordQueryMetrics(st, qStart, 0, bytesIn, relayStats{}, true, execCount, batchQueryType)
 			return true
 		}
-		RecordReadFallback(&p.routingMetrics)
-		if st.metrics != nil {
-			st.metrics.RecordReadEngineFallback()
+		if snapshotBehindFallback {
+			p.routingMetrics.FallbacksToWrite.Add(1)
+		} else {
+			RecordReadFallback(&p.routingMetrics)
+			if st.metrics != nil {
+				st.metrics.RecordReadEngineFallback()
+			}
 		}
 	}
 
@@ -1610,8 +1959,25 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 		}
 	}
 
+	var tok writeToken
+	var mayCommitWrite, nextTxHasWrites, nextImplicitWrites bool
+	var baselineGenSeq uint64
+	if strictRAW {
+		mayCommitWrite, nextTxHasWrites, nextImplicitWrites = analyzeExtendedSQLsForRAW(
+			execSQLs, terminatorType, st.txStatus != 'I', st.txHasWrites, st.implicitTxHasWrites,
+		)
+		if mayCommitWrite {
+			tok = p.watermark.BeginWrite()
+		} else {
+			baselineGenSeq = p.watermark.GenSeq()
+		}
+	}
+
 	poolWaitUs, acquired := p.ensureBackend(qctx, st)
 	if !acquired {
+		if strictRAW && tok.active {
+			p.watermark.AbortWrite(&tok)
+		}
 		if permit != nil {
 			permit.Release(true)
 		}
@@ -1634,7 +2000,13 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 		sendBackendCancel(whost, wsock, wport, b.BackendPID, b.BackendSecret)
 		_ = b.Conn.Close()
 	})
-	rc := runBatchOnBackend(st.currentBackend, false, poolWaitUs)
+	var onCommit commitBoundaryHook
+	if strictRAW && tok.active {
+		onCommit = func(cb *BackendConn, txStatus byte, hadErr bool, sawCommitTag bool, sawRollbackTag bool) {
+			p.finalizeCommitBoundary(st, cb, &tok, batchHasDDL || st.txHasDDL, txStatus, hadErr, sawCommitTag, sawRollbackTag)
+		}
+	}
+	rc := runBatchOnBackend(st.currentBackend, false, poolWaitUs, strictRAW && tok.active, onCommit)
 	stopWatch()
 	if permit != nil {
 		permit.Release(rc < 0)
@@ -1642,10 +2014,45 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 	resetExtBatch()
 	st.backendInFlight = false
 	if rc == -1 {
+		if strictRAW && tok.active {
+			p.watermark.MarkUncertain(&tok)
+		}
 		p.releaseCurrent(st, true)
 		return false
 	}
+	if strictRAW {
+		if tok.active {
+			p.watermark.MarkUncertain(&tok)
+		}
+		if terminatorType == 'S' {
+			if st.txStatus == 'I' {
+				st.txHasWrites = false
+				st.txHasDDL = false
+				st.implicitTxHasWrites = false
+			} else if !batchHadErr {
+				st.txHasWrites = nextTxHasWrites
+				st.implicitTxHasWrites = false
+				if batchHasDDL {
+					st.txHasDDL = true
+				}
+			}
+			if !mayCommitWrite && !batchHadErr && st.txStatus == 'I' && st.currentBackend != nil && !p.watermark.IsKnown() && !p.watermark.IsUncertain() {
+				if wlsn, lok := queryLSNBackend(st.currentBackend, "SELECT pg_current_wal_lsn()::text"); lok && wlsn > 0 {
+					p.watermark.ObservePrimaryBaseline(baselineGenSeq, wlsn)
+				}
+			}
+		} else if !batchHadErr {
+			st.txHasWrites = nextTxHasWrites
+			st.implicitTxHasWrites = nextImplicitWrites
+			if batchHasDDL {
+				st.txHasDDL = true
+			}
+		}
+	}
 	if terminatorType == 'S' {
+		if st.clientPortals != nil {
+			clear(st.clientPortals)
+		}
 		p.updateTxCount(st)
 		if st.txStatus == 'I' && !st.sessionPinned {
 			p.releaseCurrent(st, false)
@@ -1708,6 +2115,7 @@ func (p *TenantPool) ServeClient(client net.Conn, startupUser, expectedPass stri
 		sessionCancel: sessCancel,
 		sessionVars:   make(map[string]string),
 		clientStmts:   make(map[string]PreparedDef),
+		clientPortals: make(map[string]string),
 		txStatus:      'I',
 		bufTracker:    tracker,
 		touchActivity: touchActivity,
@@ -2014,6 +2422,7 @@ func (p *TenantPool) acquireReadBackend(ctx context.Context, clientID uint64) (*
 			}
 			b.LastClientID = clientID
 			clear(b.PreparedStmts)
+			b.ReadWatermark = ""
 		} else if !execSimpleBackend(b, "") {
 			b.Close()
 			continue
@@ -2214,7 +2623,15 @@ func relayCopyIn(b *BackendConn, client io.ReadWriter) bool {
 }
 
 func relayUntilReady(b *BackendConn, client io.ReadWriter) (stats relayStats, txStatus byte, hadErr bool, ok bool) {
+	return relayUntilReadyWithHook(b, client, false, nil)
+}
+
+func relayUntilReadyWithHook(b *BackendConn, client io.ReadWriter, holdCommitBoundary bool, onCommit commitBoundaryHook) (stats relayStats, txStatus byte, hadErr bool, ok bool) {
 	txStatus = 'I'
+	var heldMsgs []byte
+	holding := false
+	sawCommitTag := false
+	sawRollbackTag := false
 	for {
 		t, body, err := ReadPGPacket(b.Conn)
 		if err != nil {
@@ -2228,9 +2645,30 @@ func relayUntilReady(b *BackendConn, client io.ReadWriter) (stats relayStats, tx
 		if t == 'E' {
 			hadErr = true
 		}
-		if _, err := client.Write(BuildPGMessage(t, body)); err != nil {
-			return stats, txStatus, hadErr, false
+		if t == 'C' {
+			tag := parseCommandCompleteTag(body)
+			if isCommitCommandTag(tag) {
+				sawCommitTag = true
+			} else if isRollbackCommandTag(tag) {
+				sawRollbackTag = true
+			}
+			if holdCommitBoundary {
+				holding = true
+			}
 		}
+		if t == 'Z' && holdCommitBoundary {
+			holding = true
+		}
+
+		msg := BuildPGMessage(t, body)
+		if holding {
+			heldMsgs = append(heldMsgs, msg...)
+		} else {
+			if _, err := client.Write(msg); err != nil {
+				return stats, txStatus, hadErr, false
+			}
+		}
+
 		if t == 'G' {
 			if !relayCopyIn(b, client) {
 				return stats, txStatus, hadErr, false
@@ -2239,12 +2677,27 @@ func relayUntilReady(b *BackendConn, client io.ReadWriter) (stats relayStats, tx
 		}
 		if t == 'Z' && len(body) > 0 {
 			txStatus = body[0]
+			if holdCommitBoundary && onCommit != nil {
+				onCommit(b, txStatus, hadErr, sawCommitTag, sawRollbackTag)
+			}
+			if len(heldMsgs) > 0 {
+				if _, err := client.Write(heldMsgs); err != nil {
+					return stats, txStatus, hadErr, false
+				}
+			}
 			return stats, txStatus, hadErr, true
 		}
 	}
 }
 
 func relayFlushBatch(b *BackendConn, client io.ReadWriter, batch []extMsg) (stats relayStats, hadErr bool, ok bool) {
+	return relayFlushBatchWithHook(b, client, batch, false, nil)
+}
+
+func relayFlushBatchWithHook(b *BackendConn, client io.ReadWriter, batch []extMsg, holdCommitBoundary bool, onCommit commitBoundaryHook) (stats relayStats, hadErr bool, ok bool) {
+	commitPublished := false
+	sawCommitTag := false
+	sawRollbackTag := false
 	forwardPkt := func() (byte, []byte, bool) {
 		for {
 			t, body, err := ReadPGPacket(b.Conn)
@@ -2258,6 +2711,18 @@ func relayFlushBatch(b *BackendConn, client io.ReadWriter, batch []extMsg) (stat
 			}
 			if t == 'E' {
 				hadErr = true
+			}
+			if t == 'C' {
+				tag := parseCommandCompleteTag(body)
+				if isCommitCommandTag(tag) {
+					sawCommitTag = true
+					if holdCommitBoundary && onCommit != nil && !commitPublished {
+						onCommit(b, 'I', false, true, false)
+						commitPublished = true
+					}
+				} else if isRollbackCommandTag(tag) {
+					sawRollbackTag = true
+				}
 			}
 			if _, err := client.Write(BuildPGMessage(t, body)); err != nil {
 				return 0, nil, false
@@ -2306,6 +2771,13 @@ func relayFlushBatch(b *BackendConn, client io.ReadWriter, batch []extMsg) (stat
 			}
 		}
 	}
+	if holdCommitBoundary && onCommit != nil && !commitPublished {
+		txStatus := byte('I')
+		if hadErr {
+			txStatus = 'E'
+		}
+		onCommit(b, txStatus, hadErr, sawCommitTag, sawRollbackTag)
+	}
 	return stats, hadErr, true
 }
 
@@ -2323,14 +2795,16 @@ type PoolManager struct {
 	writeGov             *WriteGovernor
 	bufBudget            *BufferBudget
 	sessionBufMaxBytes   int64
-	sessionBufMaxMsgs    int
-	lazyLSN              bool
-	pools                map[string]*TenantPool
-	maxAggregateBackends int
-	peerCount            atomic.Int32
-	globalSemMu          sync.Mutex
-	globalSemCond        *sync.Cond
-	activeGlobalBackends int
+	sessionBufMaxMsgs       int
+	lazyLSN                 bool
+	tenantRAWEnabled        bool
+	singleGatewayWriteOwner bool
+	pools                   map[string]*TenantPool
+	maxAggregateBackends    int
+	peerCount               atomic.Int32
+	globalSemMu             sync.Mutex
+	globalSemCond           *sync.Cond
+	activeGlobalBackends    int
 }
 
 func NewPoolManager(maxBackends, idleTimeoutSec int, readTLS ...*tls.Config) *PoolManager {
@@ -2338,9 +2812,10 @@ func NewPoolManager(maxBackends, idleTimeoutSec int, readTLS ...*tls.Config) *Po
 		idleTimeoutSec = 300
 	}
 	manager := &PoolManager{
-		maxBackends:    maxBackends,
-		idleTimeoutSec: idleTimeoutSec,
-		pools:          make(map[string]*TenantPool),
+		maxBackends:             maxBackends,
+		idleTimeoutSec:          idleTimeoutSec,
+		singleGatewayWriteOwner: true,
+		pools:                   make(map[string]*TenantPool),
 	}
 	manager.peerCount.Store(1)
 	manager.globalSemCond = sync.NewCond(&manager.globalSemMu)
@@ -2514,6 +2989,30 @@ func (pm *PoolManager) SetLazyLSN(enabled bool) {
 	}
 }
 
+// SetTenantReadAfterWrite enables or disables opt-in tenant-level read-after-write routing across all tenant pools.
+func (pm *PoolManager) SetTenantReadAfterWrite(enabled bool) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	pm.tenantRAWEnabled = enabled
+	for _, p := range pm.pools {
+		if p != nil {
+			p.SetTenantReadAfterWrite(enabled)
+		}
+	}
+}
+
+// SetSingleGatewayWriteOwnership marks whether this Gateway is the sole writer owner for its tenants.
+func (pm *PoolManager) SetSingleGatewayWriteOwnership(owned bool) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	pm.singleGatewayWriteOwner = owned
+	for _, p := range pm.pools {
+		if p != nil {
+			p.SetSingleGatewayWriteOwnership(owned)
+		}
+	}
+}
+
 func (pm *PoolManager) SetMeteringLogger(m *MeteringLogger) {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
@@ -2545,6 +3044,7 @@ func (pm *PoolManager) GetOrCreate(route TenantRoute, wakeFn WakeFn) *TenantPool
 		if wakeFn != nil {
 			p.SetWakeFn(wakeFn)
 		}
+		p.UpdateGenerationAndEpoch(route.Generation, route.FencingEpoch)
 		if route.State == "SUSPENDED" {
 			if route.AppPassword != "" {
 				p.mu.Lock()
@@ -2560,6 +3060,7 @@ func (pm *PoolManager) GetOrCreate(route TenantRoute, wakeFn WakeFn) *TenantPool
 	p := NewTenantPool(route.TenantID, route.Host, route.SockDir, route.Port, route.AppPassword, pm.maxBackends, pm.idleTimeoutSec)
 	p.manager = pm
 	p.readTLS = pm.readTLS
+	p.UpdateGenerationAndEpoch(route.Generation, route.FencingEpoch)
 	if route.State == "SUSPENDED" {
 		p.MarkSuspended()
 	}
@@ -2576,6 +3077,8 @@ func (pm *PoolManager) GetOrCreate(route TenantRoute, wakeFn WakeFn) *TenantPool
 		p.SetBufferBudget(pm.bufBudget, pm.sessionBufMaxBytes, pm.sessionBufMaxMsgs)
 	}
 	p.SetLazyLSN(pm.lazyLSN)
+	p.SetTenantReadAfterWrite(pm.tenantRAWEnabled)
+	p.SetSingleGatewayWriteOwnership(pm.singleGatewayWriteOwner)
 	p.SetWakeFn(wakeFn)
 	pm.pools[route.TenantID] = p
 	return p
@@ -2605,6 +3108,7 @@ func (pm *PoolManager) UpsertDiscovered(route TenantRoute) {
 	if p == nil {
 		return
 	}
+	p.UpdateGenerationAndEpoch(route.Generation, route.FencingEpoch)
 	if route.State == "SUSPENDED" {
 		p.MarkSuspended()
 	} else {
@@ -2680,6 +3184,11 @@ func (pm *PoolManager) CloseAll() {
 // buffered response reaches fallbackCap, it flushes incrementally to clientConn
 // (streamStarted == true) and never falls back to PostgreSQL even on mid-stream 'E'.
 func relayReadBackendBatch(readConn, clientConn net.Conn, fallbackCap int) (rstats relayStats, txStatus byte, hadErr, streamStarted, clientOK bool) {
+	rstats, txStatus, hadErr, streamStarted, _, clientOK = relayReadBackendBatchWithStatus(readConn, clientConn, fallbackCap)
+	return
+}
+
+func relayReadBackendBatchWithStatus(readConn, clientConn net.Conn, fallbackCap int) (rstats relayStats, txStatus byte, hadErr, streamStarted, snapshotBehind, clientOK bool) {
 	const flushChunkBytes = 64 * 1024
 	if fallbackCap <= 0 {
 		fallbackCap = 1 << 20
@@ -2712,6 +3221,9 @@ func relayReadBackendBatch(readConn, clientConn net.Conn, fallbackCap int) (rsta
 		switch t {
 		case 'E':
 			hadErr = true
+			if isSnapshotBehindError(b) {
+				snapshotBehind = true
+			}
 		case 'D':
 			rstats.rowsReturned++
 			rstats.dataRowBytes += uint64(len(b))

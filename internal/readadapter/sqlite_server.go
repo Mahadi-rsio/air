@@ -556,6 +556,25 @@ func (s *SQLiteReadServer) SetGlobalLSN(lsn uint64) {
 	s.globalLSN.Store(lsn)
 }
 
+// SetTenantGeneration sets the active database generation for a tenant store.
+func (s *SQLiteReadServer) SetTenantGeneration(tenantID, generation string) error {
+	ts, err := s.getOrCreateTenant(tenantID)
+	if err != nil {
+		return err
+	}
+	ts.mu.Lock()
+	ts.Generation = generation
+	ts.mu.Unlock()
+	return nil
+}
+
+func (ts *SQLiteTenantStore) getGeneration() string {
+	ts.mu.Lock()
+	gen := ts.Generation
+	ts.mu.Unlock()
+	return gen
+}
+
 // Start binds the TCP and Unix domain socket listeners and begins serving PG v3 connections.
 func (s *SQLiteReadServer) Start() error {
 	s.mu.Lock()
@@ -1187,11 +1206,12 @@ type sqliteClientSession struct {
 	ctx         context.Context
 	conn        net.Conn
 	tenantID    string
-	user        string
-	txStatus    byte
-	sessionVars map[string]string
-	stmts       map[string]*sqlitePreparedStmt
-	portals     map[string]*sqlitePortal
+	user         string
+	txStatus     byte
+	sessionVars  map[string]string
+	reqWatermark ReadWatermarkRequirement
+	stmts        map[string]*sqlitePreparedStmt
+	portals      map[string]*sqlitePortal
 }
 
 func (sess *sqliteClientSession) sessionCtx() context.Context {
@@ -1199,6 +1219,14 @@ func (sess *sqliteClientSession) sessionCtx() context.Context {
 		return sess.ctx
 	}
 	return context.Background()
+}
+
+func (sess *sqliteClientSession) queryCtx() context.Context {
+	ctx := sess.sessionCtx()
+	if sess.reqWatermark.MinLSN > 0 || sess.reqWatermark.Generation != "" {
+		ctx = ContextWithReadWatermark(ctx, sess.reqWatermark)
+	}
+	return ctx
 }
 
 type sqliteCancelSession struct {
@@ -1432,6 +1460,8 @@ func (sess *sqliteClientSession) handleSimpleQuery(rawSQL string) bool {
 			sqlState := "42000"
 			if errors.As(err, &roErr) {
 				sqlState = "25006" // ERRCODE_READ_ONLY_SQL_TRANSACTION
+			} else if errors.Is(err, ErrSnapshotBehind) {
+				sqlState = "40001" // ERRCODE_SERIALIZATION_FAILURE (snapshot behind required watermark)
 			}
 			writePGErrorBuf(&out, "ERROR", sqlState, err.Error())
 			if sess.txStatus == 'T' {
@@ -1744,17 +1774,33 @@ func (s *SQLiteReadServer) runReaderQueryWithPlanTyped(
 		}
 	}()
 
+	watermarkReq, hasWatermarkReq := ReadWatermarkFromContext(ctx)
 	var snap *ReadSnapshot
 	if ts.NativeMode && s.nativeAdapter != nil {
 		gen := s.nativeAdapter.backend.GetTenantGeneration(ts.TenantID)
+		if hasWatermarkReq && watermarkReq.Generation != "" {
+			gen = watermarkReq.Generation
+		}
 		var err error
 		snap, err = s.nativeAdapter.GetSnapshot(ctx, ts.TenantID, gen)
 		if err != nil {
+			if hasWatermarkReq && (errors.Is(err, ErrStaleGeneration) || errors.Is(err, ErrNotFound) || errors.Is(err, context.DeadlineExceeded)) {
+				return nil, nil, &SnapshotBehindError{
+					RequiredGen: watermarkReq.Generation,
+					RequiredLSN: watermarkReq.MinLSN,
+					Reason:      err.Error(),
+				}
+			}
 			s.snapshotAcqFailures.Add(1)
 			s.queriesFailed.Add(1)
 			return nil, nil, err
 		}
 		defer func() { _ = s.nativeAdapter.ReleaseSnapshot(snap) }()
+		if hasWatermarkReq {
+			if werr := verifySnapshotMeetsWatermark(watermarkReq, snap.Generation, snap.LSN); werr != nil {
+				return nil, nil, werr
+			}
+		}
 
 		if ts.readerPool != nil {
 			var slot *sqliteReaderSlot
@@ -1827,6 +1873,14 @@ func (s *SQLiteReadServer) runReaderQueryWithPlanTyped(
 			s.queriesFailed.Add(1)
 			s.recordQueryErrorWithSQL(sqliteSQL, rerr)
 			return nil, nil, rerr
+		}
+	} else if hasWatermarkReq {
+		curLSN := ts.SyncedLSN.Load()
+		if curLSN == 0 {
+			curLSN = s.globalLSN.Load()
+		}
+		if werr := verifySnapshotMeetsWatermark(watermarkReq, ts.getGeneration(), curLSN); werr != nil {
+			return nil, nil, werr
 		}
 	}
 	if extMap, _ := ts.extCols.Load().(map[string]ColumnType); true {
@@ -2063,6 +2117,8 @@ func (sess *sqliteClientSession) execSingleStatement(stmt string, args []string,
 		sess.txStatus = 'I'
 		sess.stmts = make(map[string]*sqlitePreparedStmt)
 		sess.portals = make(map[string]*sqlitePortal)
+		sess.reqWatermark = ReadWatermarkRequirement{}
+		delete(sess.sessionVars, "air.read_watermark")
 		writePGCommandComplete(out, "DISCARD ALL")
 		return nil
 
@@ -2228,7 +2284,7 @@ func (sess *sqliteClientSession) execSingleStatement(stmt string, args []string,
 		sess.srv.queriesAllowed.Add(1)
 		return nil
 	}
-	res, err := sess.srv.executeReaderQuery(sess.sessionCtx(), ts, sqliteSQL, args)
+	res, err := sess.srv.executeReaderQuery(sess.queryCtx(), ts, sqliteSQL, args)
 	if err != nil {
 		var roErr *SQLiteReadOnlyError
 		if errors.As(err, &roErr) {
@@ -2272,6 +2328,13 @@ func (sess *sqliteClientSession) handleSetStmt(s string, out *bytes.Buffer) erro
 			return sess.rejectWrite("cannot disable read-only transaction mode")
 		}
 	}
+	if k == "air.read_watermark" {
+		req, err := parseReadWatermark(v)
+		if err != nil {
+			return err
+		}
+		sess.reqWatermark = req
+	}
 	if k != "" {
 		sess.sessionVars[k] = v
 	}
@@ -2288,6 +2351,10 @@ func (sess *sqliteClientSession) handleResetStmt(s string, out *bytes.Buffer) er
 			if k == "transaction_read_only" || k == "default_transaction_read_only" {
 				return sess.rejectWrite("cannot reset read-only transaction mode")
 			}
+		}
+		if k == "air.read_watermark" || k == "all" {
+			sess.reqWatermark = ReadWatermarkRequirement{}
+			delete(sess.sessionVars, "air.read_watermark")
 		}
 		sess.sessionVars["work_mem"] = "4MB"
 	}
@@ -2320,7 +2387,7 @@ func (sess *sqliteClientSession) handleCopyToStdout(innerSQL string, out *bytes.
 		return err
 	}
 	if sess.conn == nil {
-		res, err := sess.srv.executeReaderQuery(sess.sessionCtx(), ts, sq, nil)
+		res, err := sess.srv.executeReaderQuery(sess.queryCtx(), ts, sq, nil)
 		if err != nil {
 			return err
 		}
@@ -2358,7 +2425,7 @@ func (sess *sqliteClientSession) handleCopyToStdout(innerSQL string, out *bytes.
 	var lineBuf strings.Builder
 
 	_, _, err = sess.srv.streamReaderQueryWithPlanTyped(
-		sess.sessionCtx(), ts, sq, nil, nil, 128,
+		sess.queryCtx(), ts, sq, nil, nil, 128,
 		func(cols []SQLiteColumn) error {
 			sw.takePrefix(out)
 			var hbody bytes.Buffer
@@ -2522,7 +2589,7 @@ func (sess *sqliteClientSession) handleExplainStmt(s string, args []string, out 
 		return err
 	}
 	sq, _, cacheHit := sess.srv.translateCachedForSession(sess, ts, innerSelect, nil)
-	res, planDecision, err := sess.srv.executeReaderQueryWithPlan(sess.sessionCtx(), ts, "EXPLAIN QUERY PLAN "+sq, args)
+	res, planDecision, err := sess.srv.executeReaderQueryWithPlan(sess.queryCtx(), ts, "EXPLAIN QUERY PLAN "+sq, args)
 	if err != nil {
 		return err
 	}
@@ -2530,7 +2597,7 @@ func (sess *sqliteClientSession) handleExplainStmt(s string, args []string, out 
 	var dur time.Duration
 	if analyze {
 		start := time.Now()
-		execRes, execPlan, execErr := sess.srv.executeReaderQueryWithPlan(sess.sessionCtx(), ts, sq, args)
+		execRes, execPlan, execErr := sess.srv.executeReaderQueryWithPlan(sess.queryCtx(), ts, sq, args)
 		dur = time.Since(start)
 		if execErr != nil {
 			return execErr
@@ -2922,6 +2989,8 @@ func (sess *sqliteClientSession) handleExecute(body []byte) bool {
 				if errors.As(execErr, &roErr) {
 					sess.srv.writesBlocked.Add(1)
 					sqlState = "25006"
+				} else if errors.Is(execErr, ErrSnapshotBehind) {
+					sqlState = "40001"
 				}
 				writePGErrorBuf(&out, "ERROR", sqlState, execErr.Error())
 				if sess.txStatus == 'T' {
@@ -2940,6 +3009,8 @@ func (sess *sqliteClientSession) handleExecute(body []byte) bool {
 		sqlState := "42000"
 		if errors.As(err, &roErr) {
 			sqlState = "25006"
+		} else if errors.Is(err, ErrSnapshotBehind) {
+			sqlState = "40001"
 		}
 		writePGErrorBuf(&out, "ERROR", sqlState, err.Error())
 		if sess.txStatus == 'T' {
@@ -3258,7 +3329,7 @@ func (sess *sqliteClientSession) streamQueryToClient(ts *SQLiteTenantStore, sqli
 
 	var totalRows int64
 	_, _, err := sess.srv.streamReaderQueryWithPlanTyped(
-		sess.sessionCtx(), ts, sqliteSQL, args, paramOIDs, 128,
+		sess.queryCtx(), ts, sqliteSQL, args, paramOIDs, 128,
 		func(cols []SQLiteColumn) error {
 			sw.takePrefix(prefix)
 			if len(cols) > 0 {

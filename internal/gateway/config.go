@@ -66,6 +66,11 @@ type Config struct {
 	WriteBufferSessionMax   int64
 	WriteAdaptiveEnabled    bool
 	WriteLazyLSNEnabled     bool
+
+	// Opt-in tenant-level read-after-write routing (defaults off).
+	TenantReadAfterWriteEnabled bool
+	// DirectWritesAllowed marks deployments where writes may bypass this Gateway.
+	DirectWritesAllowed bool
 }
 
 // DefaultConfig returns a Config initialized with default values.
@@ -233,6 +238,8 @@ func LoadConfig(args []string) Config {
 	}
 	c.WriteAdaptiveEnabled = envBool("AIR_WRITE_ADAPTIVE_ENABLED", c.WriteAdaptiveEnabled)
 	c.WriteLazyLSNEnabled = envBool("AIR_WRITE_LAZY_LSN_ENABLED", c.WriteLazyLSNEnabled)
+	c.TenantReadAfterWriteEnabled = envBool("AIR_TENANT_READ_AFTER_WRITE_ENABLED", c.TenantReadAfterWriteEnabled)
+	c.DirectWritesAllowed = envBool("AIR_DIRECT_WRITES_ALLOWED", c.DirectWritesAllowed)
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -340,6 +347,12 @@ func LoadConfig(args []string) Config {
 			c.WriteAdaptiveEnabled = true
 		case "--no-write-adaptive":
 			c.WriteAdaptiveEnabled = false
+		case "--tenant-read-after-write":
+			c.TenantReadAfterWriteEnabled = true
+		case "--no-tenant-read-after-write":
+			c.TenantReadAfterWriteEnabled = false
+		case "--direct-writes-allowed":
+			c.DirectWritesAllowed = true
 		}
 	}
 
@@ -349,6 +362,12 @@ func LoadConfig(args []string) Config {
 	c.ControlPlaneURL = strings.TrimRight(c.ControlPlaneURL, "/")
 	c.NormalizeWriteGovernor()
 	return c
+}
+
+// CanOwnTenantWriteWatermark reports whether this Gateway can safely assume all
+// tenant writes pass through it (single-Gateway deployment without direct writes).
+func (c Config) CanOwnTenantWriteWatermark() bool {
+	return !c.DirectWritesAllowed && len(c.GatewayPeers) == 0 && strings.TrimSpace(c.GatewayDiscoveryHost) == ""
 }
 
 // NormalizeWriteGovernor clamps invalid Write Governor settings to safe bounds.

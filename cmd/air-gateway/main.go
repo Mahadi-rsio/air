@@ -76,6 +76,11 @@ func main() {
 	pools.SetBufferBudget(bufBudget, cfg.WriteBufferSessionMax, 4096)
 	pools.SetWriteGovernor(writeGov)
 	pools.SetLazyLSN(cfg.WriteLazyLSNEnabled)
+	pools.SetTenantReadAfterWrite(cfg.TenantReadAfterWriteEnabled)
+	pools.SetSingleGatewayWriteOwnership(cfg.CanOwnTenantWriteWatermark())
+	if cfg.TenantReadAfterWriteEnabled && !cfg.CanOwnTenantWriteWatermark() {
+		log.Printf("[air-gateway] tenant read-after-write enabled without single-gateway write ownership (peers/discovery/direct-writes active); keeping strict reads on primary")
+	}
 	metrics.SetWriteGovernorComponents(writeGov, bufBudget, telStore)
 
 	var adaptiveCtrl *gateway.AdaptiveController
