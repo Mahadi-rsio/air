@@ -446,7 +446,7 @@ func fnv1aString(s string) uint64 {
 }
 
 func (c *shardedRouteCache) get(sql string) (RouteDecision, QueryPlanHint, bool) {
-	sh := &c.shards[fnv1aString(sql)&(routeCacheShards-1)]
+	sh := &c.shards[hashRouteKey(sql)&(routeCacheShards-1)]
 	sh.mu.RLock()
 	ent, ok := sh.entries[sql]
 	sh.mu.RUnlock()
@@ -457,7 +457,7 @@ func (c *shardedRouteCache) get(sql string) (RouteDecision, QueryPlanHint, bool)
 }
 
 func (c *shardedRouteCache) put(sql string, d RouteDecision, h QueryPlanHint) {
-	sh := &c.shards[fnv1aString(sql)&(routeCacheShards-1)]
+	sh := &c.shards[hashRouteKey(sql)&(routeCacheShards-1)]
 	sh.mu.Lock()
 	if len(sh.entries) >= routeCacheShardMax {
 		clear(sh.entries)

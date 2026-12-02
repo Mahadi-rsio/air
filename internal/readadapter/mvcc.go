@@ -247,12 +247,7 @@ func xidInSnapshot(xid uint32, snap *ReadSnapshot) bool {
 	if snap.Xmax != 0 && TransactionIdFollowsOrEquals(xid, snap.Xmax) {
 		return true
 	}
-	for _, active := range snap.ActiveXIPs {
-		if active == xid {
-			return true
-		}
-	}
-	return false
+	return containsUint32Fast(snap.ActiveXIPs, xid)
 }
 
 func xidCommittedAtSnapshot(ctx context.Context, tenantID string, xid uint32, snap *ReadSnapshot, hintCommitted bool, resolver *CLOGResolver) (bool, error) {

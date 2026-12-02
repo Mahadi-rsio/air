@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 	"unsafe"
+
+	"github.com/Mahadi-rsio/air/internal/pgcompress"
 )
 
 const (
@@ -99,6 +101,10 @@ func ParsePageHeader(page []byte) (PageHeader, error) {
 
 // IsZeroPage returns true if an 8 KiB page is completely zeroed (uninitialized PG page).
 func IsZeroPage(page []byte) bool {
+	return isZeroPageFast(page)
+}
+
+func isZeroPageGo(page []byte) bool {
 	for _, b := range page {
 		if b != 0 {
 			return false
@@ -138,19 +144,14 @@ func ParseLinePointers(page []byte, hdr PageHeader) []LinePointer {
 // ParseLinePointersInto appends all ItemIdData entries into dst[:0], reusing capacity.
 func ParseLinePointersInto(page []byte, hdr PageHeader, dst []LinePointer) []LinePointer {
 	n := int(hdr.Lower-PGPageHeaderSize) / 4
+	if n <= 0 || PGPageHeaderSize+n*4 > len(page) {
+		return dst[:0]
+	}
 	out := dst[:0]
 	if cap(out) < n {
 		out = make([]LinePointer, 0, n)
 	}
-	for i := 0; i < n; i++ {
-		raw := binary.LittleEndian.Uint32(page[PGPageHeaderSize+i*4 : PGPageHeaderSize+(i+1)*4])
-		out = append(out, LinePointer{
-			Offset: uint16(raw & 0x7FFF),
-			Flags:  uint16((raw >> 15) & 0x0003),
-			Length: uint16((raw >> 17) & 0x7FFF),
-		})
-	}
-	return out
+	return parseLinePointersFast(page, n, out)
 }
 
 // HeapTupleHeader represents PostgreSQL 17 HeapTupleHeaderData.
@@ -232,10 +233,8 @@ func xidVisible(xid uint32, snap *ReadSnapshot, committedXIDs map[uint32]bool, h
 		if snap.Xmax != 0 && TransactionIdFollowsOrEquals(xid, snap.Xmax) {
 			return false
 		}
-		for _, active := range snap.ActiveXIPs {
-			if xid == active {
-				return false
-			}
+		if containsUint32Fast(snap.ActiveXIPs, xid) {
+			return false
 		}
 	}
 	if hintCommitted {
@@ -359,44 +358,11 @@ func pgLZDecompress(src []byte, rawSize int) ([]byte, error) {
 	if rawSize < 0 || rawSize > 64*1024*1024 {
 		return nil, fmt.Errorf("%w: invalid pglz rawSize=%d", ErrInvalidPage, rawSize)
 	}
-	dst := make([]byte, 0, rawSize)
-	sp := 0
-	for sp < len(src) && len(dst) < rawSize {
-		ctrl := src[sp]
-		sp++
-		for bit := 0; bit < 8 && sp < len(src) && len(dst) < rawSize; bit++ {
-			if (ctrl & (1 << uint(bit))) != 0 {
-				if sp+2 > len(src) {
-					return nil, fmt.Errorf("%w: truncated pglz backreference", ErrInvalidPage)
-				}
-				b0 := int(src[sp])
-				b1 := int(src[sp+1])
-				sp += 2
-				matchLen := (b0 & 0x0f) + 3
-				matchOff := ((b0 & 0xf0) << 4) | b1
-				if matchLen == 18 {
-					if sp >= len(src) {
-						return nil, fmt.Errorf("%w: truncated pglz extended length", ErrInvalidPage)
-					}
-					matchLen += int(src[sp])
-					sp++
-				}
-				if matchOff <= 0 || matchOff > len(dst) {
-					return nil, fmt.Errorf("%w: invalid pglz backreference offset=%d len=%d", ErrInvalidPage, matchOff, len(dst))
-				}
-				for k := 0; k < matchLen && len(dst) < rawSize; k++ {
-					dst = append(dst, dst[len(dst)-matchOff])
-				}
-			} else {
-				dst = append(dst, src[sp])
-				sp++
-			}
-		}
+	out, err := pgcompress.DecompressPGLZ(src, rawSize)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidPage, err)
 	}
-	if len(dst) != rawSize {
-		return nil, fmt.Errorf("%w: pglz decompressed len=%d want=%d", ErrInvalidPage, len(dst), rawSize)
-	}
-	return dst, nil
+	return out, nil
 }
 
 func decodeVarlena(tup []byte, off int, needValue bool) ([]byte, int, error) {

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+
+	"github.com/Mahadi-rsio/air/internal/pgcompress"
 )
 
 const (
@@ -74,83 +76,11 @@ func pgLZ4Decompress(src []byte, rawSize int) ([]byte, error) {
 	if rawSize < 0 || rawSize > maxTOASTValueBytes {
 		return nil, fmt.Errorf("%w: invalid lz4 rawSize=%d", ErrInvalidPage, rawSize)
 	}
-	if rawSize == 0 {
-		if len(src) == 0 {
-			return []byte{}, nil
-		}
-		return nil, fmt.Errorf("%w: non-empty lz4 block for rawSize=0", ErrInvalidPage)
+	out, err := pgcompress.DecompressLZ4Block(src, rawSize)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidPage, err)
 	}
-	dst := make([]byte, 0, rawSize)
-	sp := 0
-	for sp < len(src) {
-		token := src[sp]
-		sp++
-
-		// 1. Literal length
-		litLen := int(token >> 4)
-		if litLen == 15 {
-			for {
-				if sp >= len(src) {
-					return nil, fmt.Errorf("%w: truncated lz4 literal length", ErrInvalidPage)
-				}
-				b := src[sp]
-				sp++
-				litLen += int(b)
-				if b != 255 {
-					break
-				}
-			}
-		}
-		if litLen < 0 || sp+litLen > len(src) || len(dst)+litLen > rawSize {
-			return nil, fmt.Errorf("%w: lz4 literal length out of bounds (lit=%d sp=%d src=%d dst=%d raw=%d)",
-				ErrInvalidPage, litLen, sp, len(src), len(dst), rawSize)
-		}
-		dst = append(dst, src[sp:sp+litLen]...)
-		sp += litLen
-
-		// The last sequence in an LZ4 raw block ends immediately after the literals.
-		if sp == len(src) {
-			break
-		}
-
-		// 2. Match offset (2-byte little-endian)
-		if sp+2 > len(src) {
-			return nil, fmt.Errorf("%w: truncated lz4 match offset", ErrInvalidPage)
-		}
-		matchOff := int(binary.LittleEndian.Uint16(src[sp : sp+2]))
-		sp += 2
-		if matchOff <= 0 || matchOff > len(dst) {
-			return nil, fmt.Errorf("%w: invalid lz4 match offset=%d dstLen=%d", ErrInvalidPage, matchOff, len(dst))
-		}
-
-		// 3. Match length (minmatch = 4)
-		matchLen := int(token&0x0F) + 4
-		if (token & 0x0F) == 15 {
-			for {
-				if sp >= len(src) {
-					return nil, fmt.Errorf("%w: truncated lz4 match length", ErrInvalidPage)
-				}
-				b := src[sp]
-				sp++
-				matchLen += int(b)
-				if b != 255 {
-					break
-				}
-			}
-		}
-		if matchLen < 4 || len(dst)+matchLen > rawSize {
-			return nil, fmt.Errorf("%w: lz4 match length out of bounds (match=%d dst=%d raw=%d)",
-				ErrInvalidPage, matchLen, len(dst), rawSize)
-		}
-		// Copy match bytes (supports overlapping RLE copies when matchOff < matchLen).
-		for k := 0; k < matchLen; k++ {
-			dst = append(dst, dst[len(dst)-matchOff])
-		}
-	}
-	if len(dst) != rawSize {
-		return nil, fmt.Errorf("%w: lz4 decompressed len=%d want=%d", ErrInvalidPage, len(dst), rawSize)
-	}
-	return dst, nil
+	return out, nil
 }
 
 type toastChunk struct {
