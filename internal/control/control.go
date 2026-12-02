@@ -673,6 +673,7 @@ func (cp *ControlPlane) ProvisionDatabase(ctx context.Context, accountID, idempo
 	}
 
 	gen := newGenerationID()
+	var bootstrapLSN uint64
 
 	if ps := cp.getPageserver(); ps != nil {
 		// Step 2: Create/ensure tenant namespace on air-pageserver with its wrapped DEK before bootstrapping layers.
@@ -702,6 +703,7 @@ func (cp *ControlPlane) ProvisionDatabase(ctx context.Context, accountID, idempo
 				cp.rollbackOp(ctx, opID, tenantID, bErr)
 				return nil, bErr
 			}
+			bootstrapLSN = initLSN
 		}
 	}
 
@@ -776,7 +778,9 @@ func (cp *ControlPlane) ProvisionDatabase(ctx context.Context, accountID, idempo
 	}
 	cp.emitTenantEvent(ctx, tenantID, tenantEventUpsert, "ACTIVE", rt.Port, rt.FencingEpoch)
 
-	if err := cp.ensurePageserverBootstrapAndWAL(ctx, tenantID, rt); err != nil {
+	// Activation creates the tenant database and generates WAL. Its page writes can
+	// advance the Pageserver's latest LSN before the receiver has replayed that WAL.
+	if err := cp.ensurePageserverBootstrapAndWALWithGen(ctx, tenantID, rt, gen, bootstrapLSN, bootstrapLSN != 0); err != nil {
 		log.Printf("[pageserver] bootstrap/walreceiver for %s failed: %v", tenantID, err)
 	}
 

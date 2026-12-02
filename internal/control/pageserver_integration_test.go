@@ -1,6 +1,7 @@
 package control
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -15,6 +16,61 @@ import (
 	"github.com/Mahadi-rsio/air/internal/pageserver"
 	"github.com/jackc/pgx/v5"
 )
+
+func TestProvisionReplaysTenantCatalogFromBootstrap(t *testing.T) {
+	// The fixture's gRPC listener is local to the test and uses plaintext.
+	t.Setenv("AIR_MESH_TLS_CA", "")
+	t.Setenv("AIR_MESH_TLS_CERT", "")
+	t.Setenv("AIR_MESH_TLS_KEY", "")
+	tmpDir, _, ag, cp, ps := setupPhase12Env(t, nil, false)
+	ag.SetPageserverConfig(true, filepath.Join(tmpDir, "ps.sock"), 64)
+	if !ag.HasAirSmgr() {
+		t.Skip("patched PostgreSQL 17 with air_smgr is required")
+	}
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const token = "test-internal-tok"
+	server := pageserver.NewGRPCServer(ps, token)
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	client, err := NewGRPCPageserverClient(listener.Addr().String(), token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	cp.SetPageserverClient(client)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	const tenantID = "catalog_replay_tenant"
+	if _, err := cp.ProvisionDatabase(ctx, "acct_catalog", "idem-catalog", tenantID); err != nil {
+		t.Fatalf("provision tenant: %v", err)
+	}
+	t.Cleanup(func() { cp.stopWALReceiver(tenantID) })
+
+	key := pageserver.RelBlockKey(1664, 0, 1262, 0, 0) // pg_database in a fresh cluster
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	var readErr error
+	for {
+		_, replayLSN, _ := ps.GetTenantInfo(tenantID)
+		if replayLSN > 0 {
+			page, err := ps.GetPageAtLSN(ctx, tenantID, key, replayLSN)
+			readErr = err
+			if err == nil && bytes.Contains(page, []byte(tenantID+"\x00")) {
+				return
+			}
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("tenant database missing from Pageserver pg_database at replay LSN %X (read error: %v)", replayLSN, readErr)
+		case <-ticker.C:
+		}
+	}
+}
 
 func freeTCPPort(t *testing.T) int {
 	t.Helper()
