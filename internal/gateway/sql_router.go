@@ -403,12 +403,16 @@ func isSystemCatalogToken(w string) bool {
 }
 
 const (
-	routeCacheShards      = 16
-	routeCacheShardMax    = 256
-	routeCacheMaxSQLLen   = 4096
+	routeCacheShards        = 16
+	routeCacheShardMax      = 256
+	routeCacheShardMaxBytes = 256 * 1024 // 256 KiB per shard = 4 MiB total cap
+	routeCacheMaxSQLLen     = 4096
 )
 
 type cachedRouteResult struct {
+	sql      string
+	hash     uint64
+	version  uint32
 	decision RouteDecision
 	hint     QueryPlanHint
 }
@@ -416,18 +420,43 @@ type cachedRouteResult struct {
 type routeCacheShard struct {
 	mu      sync.RWMutex
 	entries map[string]cachedRouteResult
+	ring    []string
+	head    int
+	bytes   int64
+}
+
+// RouteCacheStats captures lightweight, secret-free observability counters for
+// the gateway SQL route classification cache.
+type RouteCacheStats struct {
+	Version    uint32
+	Hits       uint64
+	Misses     uint64
+	Bypasses   uint64
+	Evictions  uint64
+	Collisions uint64
+	Bytes      int64
 }
 
 type shardedRouteCache struct {
-	shards [routeCacheShards]routeCacheShard
+	engine     *hashEngine
+	version    atomic.Uint32
+	shards     [routeCacheShards]routeCacheShard
+	hits       atomic.Uint64
+	misses     atomic.Uint64
+	bypasses   atomic.Uint64
+	evictions  atomic.Uint64
+	collisions atomic.Uint64
+	totalBytes atomic.Int64
 }
 
-var defaultRouteCache = newShardedRouteCache()
+var defaultRouteCache = newShardedRouteCache(defaultHashEngine)
 
-func newShardedRouteCache() *shardedRouteCache {
-	c := &shardedRouteCache{}
+func newShardedRouteCache(eng *hashEngine) *shardedRouteCache {
+	c := &shardedRouteCache{engine: eng}
+	c.version.Store(RouteHashVersion)
 	for i := range c.shards {
 		c.shards[i].entries = make(map[string]cachedRouteResult, 64)
+		c.shards[i].ring = make([]string, 0, 64)
 	}
 	return c
 }
@@ -446,24 +475,151 @@ func fnv1aString(s string) uint64 {
 }
 
 func (c *shardedRouteCache) get(sql string) (RouteDecision, QueryPlanHint, bool) {
-	sh := &c.shards[hashRouteKey(sql)&(routeCacheShards-1)]
-	sh.mu.RLock()
-	ent, ok := sh.entries[sql]
-	sh.mu.RUnlock()
-	if !ok {
+	if c == nil || c.engine == nil || len(sql) == 0 || len(sql) > routeCacheMaxSQLLen {
+		if c != nil {
+			c.bypasses.Add(1)
+		}
 		return RouteDecision{}, QueryPlanHint{}, false
 	}
+	hv, ok := c.engine.HashUntrustedSQL(sql)
+	if !ok {
+		c.bypasses.Add(1)
+		return RouteDecision{}, QueryPlanHint{}, false
+	}
+	sh := &c.shards[hv&(routeCacheShards-1)]
+	sh.mu.RLock()
+	ent, exists := sh.entries[sql]
+	sh.mu.RUnlock()
+	if !exists {
+		c.misses.Add(1)
+		return RouteDecision{}, QueryPlanHint{}, false
+	}
+	// Defensive verification: exact original SQL match + active cache version.
+	if ent.sql != sql || ent.version != c.version.Load() {
+		c.collisions.Add(1)
+		c.misses.Add(1)
+		return RouteDecision{}, QueryPlanHint{}, false
+	}
+	c.hits.Add(1)
 	return ent.decision, ent.hint, true
 }
 
 func (c *shardedRouteCache) put(sql string, d RouteDecision, h QueryPlanHint) {
-	sh := &c.shards[hashRouteKey(sql)&(routeCacheShards-1)]
-	sh.mu.Lock()
-	if len(sh.entries) >= routeCacheShardMax {
-		clear(sh.entries)
+	if c == nil || c.engine == nil || len(sql) == 0 || len(sql) > routeCacheMaxSQLLen {
+		return
 	}
-	sh.entries[sql] = cachedRouteResult{decision: d, hint: h}
+	hv, ok := c.engine.HashUntrustedSQL(sql)
+	if !ok {
+		return
+	}
+	// Clone the SQL string so cached entries never pin an oversized caller buffer.
+	cloned := strings.Clone(sql)
+	ver := c.version.Load()
+	entryBytes := int64(len(cloned))
+
+	sh := &c.shards[hv&(routeCacheShards-1)]
+	sh.mu.Lock()
+	if existing, exists := sh.entries[cloned]; exists {
+		if existing.version == ver && existing.hash != hv {
+			c.collisions.Add(1)
+		}
+		sh.entries[cloned] = cachedRouteResult{
+			sql:      existing.sql,
+			hash:     hv,
+			version:  ver,
+			decision: d,
+			hint:     h,
+		}
+		sh.mu.Unlock()
+		return
+	}
+	// Bounded FIFO eviction by both entry count and shard byte budget.
+	for (len(sh.entries) >= routeCacheShardMax || sh.bytes+entryBytes > routeCacheShardMaxBytes) && len(sh.entries) > 0 {
+		if sh.head >= len(sh.ring) {
+			// Compact ring if somehow exhausted
+			clear(sh.entries)
+			c.totalBytes.Add(-sh.bytes)
+			sh.bytes = 0
+			sh.ring = sh.ring[:0]
+			sh.head = 0
+			c.evictions.Add(1)
+			break
+		}
+		oldKey := sh.ring[sh.head]
+		sh.ring[sh.head] = ""
+		sh.head++
+		if _, present := sh.entries[oldKey]; present {
+			delete(sh.entries, oldKey)
+			oldLen := int64(len(oldKey))
+			sh.bytes -= oldLen
+			c.totalBytes.Add(-oldLen)
+			c.evictions.Add(1)
+		}
+	}
+	if sh.head > 0 && sh.head*2 >= len(sh.ring) {
+		n := copy(sh.ring, sh.ring[sh.head:])
+		for i := n; i < len(sh.ring); i++ {
+			sh.ring[i] = ""
+		}
+		sh.ring = sh.ring[:n]
+		sh.head = 0
+	}
+	sh.entries[cloned] = cachedRouteResult{
+		sql:      cloned,
+		hash:     hv,
+		version:  ver,
+		decision: d,
+		hint:     h,
+	}
+	sh.ring = append(sh.ring, cloned)
+	sh.bytes += entryBytes
+	c.totalBytes.Add(entryBytes)
 	sh.mu.Unlock()
+}
+
+// Invalidate bumps the route cache version and clears all cached entries safely.
+func (c *shardedRouteCache) Invalidate() {
+	if c == nil {
+		return
+	}
+	c.version.Add(1)
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.Lock()
+		clear(sh.entries)
+		c.totalBytes.Add(-sh.bytes)
+		sh.bytes = 0
+		sh.ring = sh.ring[:0]
+		sh.head = 0
+		sh.mu.Unlock()
+	}
+}
+
+// Stats returns a point-in-time snapshot of route cache observability counters.
+func (c *shardedRouteCache) Stats() RouteCacheStats {
+	if c == nil {
+		return RouteCacheStats{}
+	}
+	return RouteCacheStats{
+		Version:    c.version.Load(),
+		Hits:       c.hits.Load(),
+		Misses:     c.misses.Load(),
+		Bypasses:   c.bypasses.Load(),
+		Evictions:  c.evictions.Load(),
+		Collisions: c.collisions.Load(),
+		Bytes:      c.totalBytes.Load(),
+	}
+}
+
+// RouteCacheMetrics returns observability statistics for the default gateway route cache.
+func RouteCacheMetrics() RouteCacheStats {
+	return defaultRouteCache.Stats()
+}
+
+// InvalidateRouteCache clears the default gateway SQL route cache (e.g. after
+// capability registry updates or hash backend rollback).
+func InvalidateRouteCache() {
+	defaultRouteCache.Invalidate()
 }
 
 // ClassifySQLWithHint classifies a SQL string using the AST parser and CapabilityRegistry
@@ -482,6 +638,8 @@ func ClassifySQLWithRegistry(sql string, reg *CapabilityRegistry) (RouteDecision
 		if d, h, ok := defaultRouteCache.get(sql); ok {
 			return d, h
 		}
+	} else {
+		defaultRouteCache.bypasses.Add(1)
 	}
 	script := ParseSQLAST(sql)
 	overall := RouteDecision{RouteTargetReadEngine, RouteReasonReadOnlySelect}

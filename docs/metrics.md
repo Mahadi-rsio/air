@@ -36,6 +36,19 @@ Setting `-metrics-addr ""` (or `off` / `disabled`) disables the dedicated metric
 | `client_disconnects_total` | Counter | — | Total client TCP disconnects detected while a backend query was in flight. |
 | `query_cancellations_total` | Counter | — | Total query cancellations propagated to Read Engine or PostgreSQL primary. |
 
+### Route Hashing & Classification Cache
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `air_gateway_route_hash_backend_info` | Gauge | `version`, `untrusted_backend`, `internal_backend`, `hw_available`, `hw_enabled`, `fallback_active`, `keyed_ready` | Active gateway hashing backend and hardware acceleration state (value `1`). |
+| `air_gateway_route_hash_selftest_failures_total` | Counter | — | Startup self-test failures that triggered automatic fallback. |
+| `air_gateway_route_cache_hits_total` | Counter | — | SQL route classification cache hits. |
+| `air_gateway_route_cache_misses_total` | Counter | — | SQL route classification cache misses. |
+| `air_gateway_route_cache_bypasses_total` | Counter | — | Cache bypasses (oversized SQL, non-default registry, or fail-closed CSPRNG disable). |
+| `air_gateway_route_cache_evictions_total` | Counter | — | Bounded FIFO evictions (per-shard entry or byte cap). |
+| `air_gateway_route_cache_collisions_total` | Counter | — | Defensive entry verification or version/hash mismatches (treated as cache miss). |
+| `air_gateway_route_cache_bytes` | Gauge | — | Current cached SQL string bytes (capped at 4 MiB total). |
+
 *(Existing Gateway metrics such as `air_gateway_connections_active`, `air_gateway_queries_total`, `air_gateway_pool_backends_active`, `air_gateway_timeouts_total`, and `air_gateway_pool_exhausted_total` remain exported on the same endpoint.)*
 
 ---

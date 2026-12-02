@@ -1,17 +1,14 @@
-//go:build amd64
+//go:build amd64 && !purego
 
 package gateway
 
 import "golang.org/x/sys/cpu"
 
-var hasSSE42 = cpu.X86.HasSSE42
+var hwSSE42Detected = cpu.X86.HasSSE42
 
 //go:noescape
-func hashStringSSE42(s string) uint64
+func hashStringSSE42(s string, seed1, seed2 uint32) uint64
 
-func hashRouteKey(s string) uint64 {
-	if hasSSE42 {
-		return hashStringSSE42(s)
-	}
-	return fnv1aString(s)
+func hashStringCRC32CHW(s string, seed1, seed2 uint32) uint64 {
+	return hashStringSSE42(s, seed1, seed2)
 }

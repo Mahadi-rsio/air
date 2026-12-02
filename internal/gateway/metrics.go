@@ -572,5 +572,18 @@ func (m *MetricsRegistry) ToPrometheus(poolSnaps []PoolTenantSnapshot) string {
 		fmt.Fprintf(&b, "# HELP air_cell_memory_oom_events Latest cell cgroup OOM event count\n# TYPE air_cell_memory_oom_events counter\nair_cell_memory_oom_events %d\n", tel.MemoryOOMEvents)
 	}
 
+	hs := HashEngineMetrics()
+	fmt.Fprintf(&b, "# HELP air_gateway_route_hash_backend_info Active gateway SQL route hashing backend and hardware acceleration state\n# TYPE air_gateway_route_hash_backend_info gauge\nair_gateway_route_hash_backend_info{version=\"%d\",untrusted_backend=\"%s\",internal_backend=\"%s\",hw_available=\"%t\",hw_enabled=\"%t\",fallback_active=\"%t\",keyed_ready=\"%t\"} 1\n",
+		hs.Version, hs.UntrustedBackend, hs.InternalBackend, hs.HWAccelAvailable, hs.HWAccelEnabled, hs.FallbackActive, hs.KeyedReady)
+	prom.WriteCounter(&b, "air_gateway_route_hash_selftest_failures_total", "Total startup self-test failures in gateway hash engine", hs.SelfTestFailures)
+
+	rcs := RouteCacheMetrics()
+	prom.WriteCounter(&b, "air_gateway_route_cache_hits_total", "Total SQL route classification cache hits", rcs.Hits)
+	prom.WriteCounter(&b, "air_gateway_route_cache_misses_total", "Total SQL route classification cache misses", rcs.Misses)
+	prom.WriteCounter(&b, "air_gateway_route_cache_bypasses_total", "Total SQL route classification cache bypasses", rcs.Bypasses)
+	prom.WriteCounter(&b, "air_gateway_route_cache_evictions_total", "Total SQL route classification cache evictions", rcs.Evictions)
+	prom.WriteCounter(&b, "air_gateway_route_cache_collisions_total", "Total SQL route classification cache verification/collision events", rcs.Collisions)
+	prom.WriteGauge(&b, "air_gateway_route_cache_bytes", "Current cached SQL string bytes in gateway route cache", rcs.Bytes)
+
 	return b.String()
 }
