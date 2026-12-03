@@ -16,7 +16,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 # Stage 2: Build patched PostgreSQL 17.12 (smgr_hook) + supautils + air_smgr on Alpine (musl)
 FROM alpine:3.21 AS pg-builder
 RUN apk add --no-cache \
-    ca-certificates curl bzip2 patch git build-base pkgconf \
+    ca-certificates curl bzip2 patch git build-base pkgconf perl \
     bison flex readline-dev zlib-dev openssl-dev libxml2-dev \
     ossp-uuid-dev icu-dev linux-headers \
     && curl -fsSL --retry 5 --retry-all-errors https://ftp.postgresql.org/pub/source/v17.12/postgresql-17.12.tar.bz2 -o /tmp/pg17.tar.bz2 \
