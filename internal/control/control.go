@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Mahadi-rsio/air/internal/auth"
 	"github.com/Mahadi-rsio/air/internal/backup"
 	"github.com/Mahadi-rsio/air/internal/cell"
 	"github.com/Mahadi-rsio/air/internal/crypto"
@@ -78,8 +79,12 @@ type ControlPlaneConfig struct {
 	KMS            *crypto.EnvelopeKMS
 	R2Primary      bool
 	EvictOnSuspend bool
-	InternalToken  string
-	BackendHost    string
+	InternalToken   string
+	BackendHost     string
+	JWKSURL         string
+	JWTIssuer       string
+	JWTAudience     string
+	JWTAccountClaim string
 }
 
 // ControlPlane manages durable PG17 metadata, schema migrations, provisioning state machine, and tenant routing.
@@ -107,6 +112,7 @@ type ControlPlane struct {
 	evictOnSuspend       bool
 	internalToken        string
 	backendHost          string
+	jwtVerifier          *auth.JWKSVerifier
 	pageserver           PageserverClient
 	readEngine           ReadEngineClient
 	gatewayAdmin         GatewayAdminClient
@@ -243,6 +249,19 @@ func NewControlPlaneWithConfig(ctx context.Context, cfg ControlPlaneConfig) (*Co
 		internalToken:  cfg.InternalToken,
 		backendHost:    strings.TrimSpace(cfg.BackendHost),
 		lastActivity:   make(map[string]time.Time),
+	}
+	if strings.TrimSpace(cfg.JWKSURL) != "" {
+		verifier, err := auth.NewJWKSVerifier(auth.JWKSConfig{
+			JWKSURL:        cfg.JWKSURL,
+			Issuer:         cfg.JWTIssuer,
+			Audience:       cfg.JWTAudience,
+			AccountIDClaim: cfg.JWTAccountClaim,
+		})
+		if err != nil {
+			pool.Close()
+			return nil, fmt.Errorf("init jwks verifier: %w", err)
+		}
+		cp.jwtVerifier = verifier
 	}
 	if err := cp.runMigrations(ctx); err != nil {
 		pool.Close()

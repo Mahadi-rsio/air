@@ -86,8 +86,12 @@ func main() {
 		KMS:            kms,
 		R2Primary:      cfg.R2Primary,
 		EvictOnSuspend: cfg.EvictOnSuspend,
-		InternalToken:  cfg.InternalToken,
-		BackendHost:    cfg.BackendHost,
+		InternalToken:   cfg.InternalToken,
+		BackendHost:     cfg.BackendHost,
+		JWKSURL:         cfg.JWKSURL,
+		JWTIssuer:       cfg.JWTIssuer,
+		JWTAudience:     cfg.JWTAudience,
+		JWTAccountClaim: cfg.JWTAccountClaim,
 	})
 	if err != nil {
 		ag.Close()

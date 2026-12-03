@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Mahadi-rsio/air/internal/auth"
 	"github.com/Mahadi-rsio/air/internal/backup"
 	"github.com/Mahadi-rsio/air/internal/cell"
 	"github.com/Mahadi-rsio/air/internal/tenant"
@@ -473,15 +474,28 @@ func (cp *ControlPlane) authMiddleware() gin.HandlerFunc {
 			return
 		}
 		rawToken := strings.TrimSpace(authHeader[7:])
-		accountID, _, err := cp.AuthenticateAPIKey(c.Request.Context(), rawToken)
-		if err != nil {
-			if errors.Is(err, ErrUnauthorized) {
-				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
-			} else {
-				c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "authentication check failed"})
+
+		var accountID string
+		if cp.jwtVerifier != nil && auth.LooksLikeJWT(rawToken) {
+			claims, err := cp.jwtVerifier.Verify(c.Request.Context(), rawToken)
+			if err != nil {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": ErrUnauthorized.Error()})
+				return
 			}
-			return
+			accountID = claims.AccountID
+		} else {
+			var err error
+			accountID, _, err = cp.AuthenticateAPIKey(c.Request.Context(), rawToken)
+			if err != nil {
+				if errors.Is(err, ErrUnauthorized) {
+					c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+				} else {
+					c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "authentication check failed"})
+				}
+				return
+			}
 		}
+
 		if hdrAcct := strings.TrimSpace(c.GetHeader("X-Account-ID")); hdrAcct != "" && hdrAcct != accountID {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": ErrForbidden.Error()})
 			return

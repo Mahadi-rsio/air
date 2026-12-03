@@ -28,6 +28,10 @@ type Config struct {
 	BackendHost        string
 	BootstrapAPIKey    string
 	BootstrapAccountID string
+	JWKSURL            string
+	JWTIssuer          string
+	JWTAudience        string
+	JWTAccountClaim    string
 	RequireTLS         bool
 	TLSCertPath        string
 	TLSKeyPath         string
@@ -90,6 +94,10 @@ func Load(args []string) (Config, error) {
 	cfg.BackendHost = envOr("AIR_BACKEND_HOST", cfg.BackendHost)
 	cfg.BootstrapAPIKey = envOr("AIR_BOOTSTRAP_API_KEY", cfg.BootstrapAPIKey)
 	cfg.BootstrapAccountID = envOr("AIR_BOOTSTRAP_ACCOUNT_ID", cfg.BootstrapAccountID)
+	cfg.JWKSURL = envOr("AIR_JWKS_URL", cfg.JWKSURL)
+	cfg.JWTIssuer = envOr("AIR_JWT_ISSUER", cfg.JWTIssuer)
+	cfg.JWTAudience = envOr("AIR_JWT_AUDIENCE", cfg.JWTAudience)
+	cfg.JWTAccountClaim = envOr("AIR_JWT_ACCOUNT_CLAIM", cfg.JWTAccountClaim)
 	cfg.TLSCertPath = envOr("AIR_TLS_CERT", cfg.TLSCertPath)
 	cfg.TLSKeyPath = envOr("AIR_TLS_KEY", cfg.TLSKeyPath)
 	cfg.R2Endpoint = envOr("AIR_R2_ENDPOINT", cfg.R2Endpoint)
@@ -157,6 +165,10 @@ func Load(args []string) (Config, error) {
 	fs.StringVar(&cfg.BackendHost, "backend-host", cfg.BackendHost, "Backend PostgreSQL host returned/used for remote gateway routing (defaults to 127.0.0.1)")
 	fs.StringVar(&cfg.BootstrapAPIKey, "bootstrap-api-key", cfg.BootstrapAPIKey, "Optional bootstrap Bearer API key to seed on startup")
 	fs.StringVar(&cfg.BootstrapAccountID, "bootstrap-account-id", cfg.BootstrapAccountID, "Account ID bound to --bootstrap-api-key")
+	fs.StringVar(&cfg.JWKSURL, "jwks-url", cfg.JWKSURL, "Remote JWKS URL for Bearer JWT verification on the Control Plane API")
+	fs.StringVar(&cfg.JWTIssuer, "jwt-issuer", cfg.JWTIssuer, "Expected JWT iss claim when --jwks-url is configured")
+	fs.StringVar(&cfg.JWTAudience, "jwt-audience", cfg.JWTAudience, "Expected JWT aud claim when --jwks-url is configured")
+	fs.StringVar(&cfg.JWTAccountClaim, "jwt-account-claim", cfg.JWTAccountClaim, "JWT claim name for account_id (defaults to account_id, then sub)")
 	fs.BoolVar(&cfg.RequireTLS, "require-tls", cfg.RequireTLS, "Require SSL/TLS negotiation on all Gateway client connections")
 	fs.StringVar(&cfg.TLSCertPath, "tls-cert", cfg.TLSCertPath, "Optional path to PEM TLS certificate for Gateway")
 	fs.StringVar(&cfg.TLSKeyPath, "tls-key", cfg.TLSKeyPath, "Optional path to PEM TLS private key for Gateway")
