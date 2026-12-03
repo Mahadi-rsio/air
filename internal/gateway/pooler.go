@@ -417,10 +417,11 @@ type TenantPool struct {
 	suspended      bool
 	fencingEpoch   int64
 	idlePool       []*BackendConn
-	readHost       string
-	readSockDir    string
-	readPort       int
-	readIdlePool   []*BackendConn
+	readHost          string
+	readSockDir       string
+	readPort          int
+	readInternalToken string
+	readIdlePool      []*BackendConn
 	routingMetrics RoutingMetrics
 	wakeFn         WakeFn
 	metering       *MeteringLogger
@@ -1341,7 +1342,7 @@ func (p *TenantPool) executeSimpleAndRelayWithCommitHook(ctx context.Context, st
 	ioOK = true
 	poolWaitUs, acquired := p.ensureBackend(ctx, st)
 	if !acquired {
-		p.recordQueryMetrics(st, qStart, poolWaitUs, bytesIn, relayStats{}, true, 1, queryType)
+		p.recordQueryMetrics(st, qStart, poolWaitUs, bytesIn, relayStats{}, true, 1, PrimaryQueryType(queryType))
 		return true, true, false
 	}
 	st.setBackendInFlight(true)
@@ -1400,7 +1401,7 @@ func (p *TenantPool) executeSimpleAndRelayWithCommitHook(ctx context.Context, st
 	st.setTxStatus(txStatus)
 	st.finalizeTxSessionVars(hadErr, sawRollback)
 	st.setBackendInFlight(false)
-	p.recordQueryMetrics(st, qStart, poolWaitUs, bytesIn, rstats, hadErr, 1, queryType)
+	p.recordQueryMetrics(st, qStart, poolWaitUs, bytesIn, rstats, hadErr, 1, PrimaryQueryType(queryType))
 	p.updateTxCount(st)
 	return hadErr, true, true
 }
@@ -1452,11 +1453,11 @@ func (p *TenantPool) syncReadEngineForQuery(ctx context.Context, st *clientSessi
 	if tryProbe && !isSusp && minWriteLSN != ^uint64(0) && (isHalfOpenProbe || rlsn == 0 || (minWriteLSN > 0 && rlsn < minWriteLSN)) {
 		if rb, err := p.acquireReadBackend(ctx, st.clientID); err == nil && rb != nil {
 			if fresh, ok := queryLSNBackend(rb, "SELECT COALESCE(pg_last_wal_replay_lsn(), pg_current_wal_lsn())::text"); ok {
-				rlsn = fresh
-				p.readEngineLSN.Store(fresh)
-				p.readEngineLSNUpdatedAt.Store(time.Now().UnixNano())
+				p.UpdateReadEngineLSN(fresh)
+				rlsn = p.readEngineLSN.Load()
+			} else {
+				p.recordReadEngineSuccess()
 			}
-			p.recordReadEngineSuccess()
 			p.releaseReadBackend(rb, false)
 		} else {
 			p.recordReadEngineFailure()
@@ -2748,7 +2749,7 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 			}
 			batchHadErr = hadErr
 			st.setTxStatus(txStatus)
-			p.recordQueryMetrics(st, qStart, waitUs, bytesIn, rstats, hadErr, execCount, batchQueryType)
+			p.recordQueryMetrics(st, qStart, waitUs, bytesIn, rstats, hadErr, execCount, PrimaryQueryType(batchQueryType))
 			if !strictRAW && !isReadBackend && rport > 0 && !hadErr {
 				p.recordPrimaryWriteState(st, targetB, batchHasWrite, batchHasDDL)
 			}
@@ -2760,7 +2761,7 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 			return -1
 		}
 		batchHadErr = hadErr
-		p.recordQueryMetrics(st, qStart, waitUs, bytesIn, rstats, hadErr, execCount, batchQueryType)
+		p.recordQueryMetrics(st, qStart, waitUs, bytesIn, rstats, hadErr, execCount, PrimaryQueryType(batchQueryType))
 		return 1
 	}
 
@@ -3648,8 +3649,11 @@ func (p *TenantPool) acquireReadBackend(ctx context.Context, clientID uint64) (*
 	}
 
 	p.mu.Lock()
-	rhost, rsock, rport, pass := p.readHost, p.readSockDir, p.readPort, p.appPassword
+	rhost, rsock, rport, pass, tok := p.readHost, p.readSockDir, p.readPort, p.appPassword, p.readInternalToken
 	p.mu.Unlock()
+	if tok != "" {
+		pass = tok
+	}
 	if rport <= 0 && rsock == "" {
 		p.releaseReadSlot()
 		return nil, fmt.Errorf("read engine disabled")
@@ -4161,6 +4165,7 @@ type PoolManager struct {
 	readHost                string
 	readSockDir             string
 	readPort                int
+	internalToken           string
 	metering                *MeteringLogger
 	writeGov                *WriteGovernor
 	bufBudget               *BufferBudget
@@ -4514,6 +4519,20 @@ func (pm *PoolManager) SetReadEngineEndpoint(host, sockDir string, port int) {
 	}
 }
 
+// SetInternalToken configures the shared internal token used by TenantPools when authenticating to read-engine.
+func (pm *PoolManager) SetInternalToken(token string) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	pm.internalToken = token
+	for _, p := range pm.pools {
+		if p != nil {
+			p.mu.Lock()
+			p.readInternalToken = token
+			p.mu.Unlock()
+		}
+	}
+}
+
 func (pm *PoolManager) GetOrCreate(route TenantRoute, wakeFn WakeFn) *TenantPool {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
@@ -4537,6 +4556,7 @@ func (pm *PoolManager) GetOrCreate(route TenantRoute, wakeFn WakeFn) *TenantPool
 	p := NewTenantPool(route.TenantID, route.Host, route.SockDir, route.Port, route.AppPassword, pm.maxBackends, pm.idleTimeoutSec)
 	p.manager = pm
 	p.readTLS = pm.readTLS
+	p.readInternalToken = pm.internalToken
 	p.UpdateGenerationAndEpoch(route.Generation, route.FencingEpoch)
 	if route.State == "SUSPENDED" {
 		p.MarkSuspended()

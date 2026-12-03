@@ -11,6 +11,7 @@ const (
 	XLogPageMagic     uint16 = 0xD116
 	XLogPageMagicPG15 uint16 = 0xD110
 	XLogPageSize      int    = 8192
+	XLogSegSize       uint64 = 16 * 1024 * 1024
 	SizeOfXLogRecord  int    = 24
 	SizeOfShortPHD    int    = 24
 	SizeOfLongPHD     int    = 40
@@ -103,7 +104,7 @@ func DecodeWALRecord(lsn uint64, raw []byte) (*DecodedWALRecord, error) {
 	recBuf := raw[:totLen]
 	rec := &DecodedWALRecord{
 		LSN:       lsn,
-		EndLSN:    lsn + uint64(totLen),
+		EndLSN:    lsn + uint64(maxAlign8(int(totLen))),
 		TotalLen:  totLen,
 		XID:       binary.LittleEndian.Uint32(recBuf[4:8]),
 		PrevLSN:   binary.LittleEndian.Uint64(recBuf[8:16]),
@@ -343,6 +344,7 @@ func ParseWALPages(data []byte) ([]*DecodedWALRecord, error) {
 					if err != nil {
 						return out, err
 					}
+					rec.EndLSN = nextWALRecPtr(pageAddr, pos)
 					out = append(out, rec)
 					contBuf = nil
 					contNeed = 0
@@ -365,8 +367,10 @@ func ParseWALPages(data []byte) ([]*DecodedWALRecord, error) {
 				if err != nil {
 					return out, err
 				}
+				nextPos := pos + maxAlign8(totLen)
+				rec.EndLSN = nextWALRecPtr(pageAddr, nextPos)
 				out = append(out, rec)
-				pos += maxAlign8(totLen)
+				pos = nextPos
 			} else {
 				contLSN = recLSN
 				contBuf = append([]byte(nil), page[pos:XLogPageSize]...)
@@ -380,6 +384,20 @@ func ParseWALPages(data []byte) ([]*DecodedWALRecord, error) {
 
 func maxAlign8(n int) int {
 	return (n + 7) &^ 7
+}
+
+// nextWALRecPtr returns PostgreSQL's next XLogRecPtr (matching pg_current_wal_lsn() /
+// XLogBytePosToRecPtr) given a WAL page base address and the 8-byte aligned offset
+// immediately after a decoded WAL record.
+func nextWALRecPtr(pageAddr uint64, nextPos int) uint64 {
+	if nextPos < XLogPageSize {
+		return pageAddr + uint64(nextPos)
+	}
+	nextPage := pageAddr + uint64(XLogPageSize)
+	if nextPage%XLogSegSize == 0 {
+		return nextPage + uint64(SizeOfLongPHD)
+	}
+	return nextPage + uint64(SizeOfShortPHD)
 }
 
 // WALStreamParser incrementally decodes PG17 WAL records from streaming walsender chunks
@@ -452,10 +470,12 @@ func (p *WALStreamParser) Push(chunk []byte) ([]*DecodedWALRecord, error) {
 				if p.pos+take > XLogPageSize {
 					take = XLogPageSize - p.pos
 				}
-				if pageLen < p.pos+take {
+				alignedTake := maxAlign8(take)
+				if pageLen < p.pos+take || (pageLen < p.pos+alignedTake && pageLen < XLogPageSize) {
 					p.inPage = false
 					break
 				}
+				nextPos := p.pos + alignedTake
 				if (info & XLPFirstIsOverwriteContRec) != 0 {
 					p.contBuf = nil
 					p.contNeed = 0
@@ -467,17 +487,13 @@ func (p *WALStreamParser) Push(chunk []byte) ([]*DecodedWALRecord, error) {
 						if err != nil {
 							return out, err
 						}
+						rec.EndLSN = nextWALRecPtr(p.pageAddr, nextPos)
 						out = append(out, rec)
 						p.contBuf = nil
 						p.contNeed = 0
 					}
 				}
-				p.pos += maxAlign8(take)
-				if pageLen < p.pos && pageLen < XLogPageSize {
-					p.pos -= maxAlign8(take)
-					p.inPage = false
-					break
-				}
+				p.pos = nextPos
 			}
 		}
 
@@ -501,8 +517,10 @@ func (p *WALStreamParser) Push(chunk []byte) ([]*DecodedWALRecord, error) {
 				if err != nil {
 					return out, fmt.Errorf("pageAddr=%x pos=%d totLen=%d: %w", p.pageAddr, p.pos, totLen, err)
 				}
+				nextPos := p.pos + maxAlign8(totLen)
+				rec.EndLSN = nextWALRecPtr(p.pageAddr, nextPos)
 				out = append(out, rec)
-				p.pos += maxAlign8(totLen)
+				p.pos = nextPos
 			} else {
 				if pageLen < XLogPageSize {
 					break

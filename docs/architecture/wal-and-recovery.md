@@ -19,7 +19,8 @@ flowchart LR
 ```
 
 - **Replication & Local Segment Fallback**: `WALReceiver` connects to the tenant PostgreSQL 17 instance using the physical replication protocol (`START_REPLICATION`) and falls back to scanning closed segment files in `pg_wal/` if replication is interrupted.
-- **Record Decoding**: [walrecord.go](file:///workspaces/air/internal/pageserver/walrecord.go) decodes PostgreSQL 17 `XLogRecord` headers (`xl_tot_len`, `xl_xid`, `xl_prev`, `xl_info`, `xl_rmid`), extracts block references (`BKPBLOCK_*`), full-page writes (`BKPIMAGE_*`), and WAL payload fragments, and indexes them by `(RelKey, BlockNo, LSN)`.
+- **Record Decoding**: [walrecord.go](file:///workspaces/air/internal/pageserver/walrecord.go) and [walparser.go](file:///workspaces/air/internal/pageserver/walparser.go) decode PostgreSQL 17 `XLogRecord` headers (`xl_tot_len`, `xl_xid`, `xl_prev`, `xl_info`, `xl_rmid`), extract block references (`BKPBLOCK_*`), full-page writes (`BKPIMAGE_*`), and WAL payload fragments, and index them by `(RelKey, BlockNo, LSN)`.
+- **PG17 `EndLSN` Parity**: `DecodeWALRecord`, `ParseWALPages`, and `WALStreamParser.Push` compute `EndLSN` using PostgreSQL 17's 8-byte `MAXALIGN` padding and `nextWALRecPtr` page/16 MiB segment header boundary rules (`SizeOfShortPHD` / `SizeOfLongPHD`), so `tl.WALLastLSN()` matches `pg_current_wal_lsn()` with 0-byte lag for causal read-after-write routing.
 - **WAL Redo (`internal/pageserver/walredo.go`)**: When a delta record requires PostgreSQL-native redo application rather than a full-page image replacement, `PostgresRedoApplier` applies the WAL record sequence onto the base 8 KiB page image.
 
 ---

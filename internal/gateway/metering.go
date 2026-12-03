@@ -88,11 +88,20 @@ type TenantUsageDelta struct {
 // IsWriteQueryType returns true if a normalized QueryType represents a mutating/write query.
 func IsWriteQueryType(queryType string) bool {
 	switch strings.ToUpper(strings.TrimSpace(queryType)) {
-	case "INSERT", "UPDATE", "DELETE", "MERGE", "DDL", "COPY":
+	case "INSERT", "UPDATE", "DELETE", "MERGE", "DDL", "COPY", "PRIMARY":
 		return true
 	default:
 		return false
 	}
+}
+
+// PrimaryQueryType normalizes a query type executed on the primary backend so
+// reads or utility statements served by primary are always counted as writes.
+func PrimaryQueryType(queryType string) string {
+	if IsWriteQueryType(queryType) {
+		return queryType
+	}
+	return "PRIMARY"
 }
 
 // IsReadQueryType returns true if a normalized QueryType represents a read query.

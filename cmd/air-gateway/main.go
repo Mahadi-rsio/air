@@ -69,6 +69,7 @@ func main() {
 		log.Fatal(err)
 	}
 	pools := gateway.NewPoolManager(cfg.PoolMaxBackends, cfg.PoolIdleTimeoutSec, meshTLS)
+	pools.SetInternalToken(cfg.InternalToken)
 
 	bufBudget := gateway.NewBufferBudget(cfg.WriteBufferGlobalMax)
 	writeGov := gateway.NewWriteGovernor(cfg)

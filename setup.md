@@ -33,6 +33,7 @@ Client (psql/SDK) ->|   air-gateway (:5432)  |<- Admin HTTP (:8081) / gRPC (:909
 - **Read Replica Engine (`air-read-engine`)**: Shared SQLite read replica reading PG17 pages directly from the Pageserver. Serves read queries on PG wire port `5433` and `ReadEngineService` gRPC on `:9092` (no HTTP admin API).
 - **Pageserver (`air-pageserver`)**: Storage node intercepting relation page reads (`GetPage@LSN`), ingesting WAL records, generating L0/L1 layers, and synchronizing with Cloudflare R2 / S3 cold storage. Exposes `PageserverService` gRPC on `:9091` (no HTTP admin API).
 - **External Metadata PostgreSQL (`air-meta-postgres`)**: Stores control-plane metadata and query metering (`clusters`, `tenant_events`, `api_keys`, `provisioning_ops`, `idempotency_records`, `backup_ops`, `offload_ops`, `restore_ops`, `query_metering`, `schema_migrations`) via `AIR_META_DSN`.
+- **Local S3/R2 Object Storage (`minio`, `minio-init`)**: Included in `docker-compose.yml` using `cgr.dev/chainguard/minio:latest` to provide an S3-compatible R2 endpoint (`http://minio:9000`, bucket `air-r2`) for Pageserver layers and encrypted backups in local Docker deployments.
 - **Shared Master KEK (`AIR_MASTER_KEY_HEX`)**: 32-byte (64 hex chars) key shared between `air-server` and `air-pageserver` so envelope-encrypted tenant DEKs can be unwrapped across separate containers/hosts.
 - **Internal Mesh Auth (`AIR_INTERNAL_TOKEN`)**: Shared secret authenticating all inter-service gRPC and Admin HTTP calls.
 
@@ -214,7 +215,7 @@ SQL
 ```
 
 ### Step 4: Verify Query Metering
-AIR Gateway logs every tenant query and flushes to `query_metering` in `air-meta-postgres`:
+AIR Gateway logs every tenant query and flushes to `query_metering` in `air-meta-postgres` (queries served by `air-read-engine` are logged as `SELECT` / `read_queries`, while queries executed on primary `air-server` — including read fallbacks — are logged as `PRIMARY` or their write type and counted as `write_queries`):
 
 ```bash
 docker compose exec -T air-meta-postgres psql -U air_meta -d air_meta \

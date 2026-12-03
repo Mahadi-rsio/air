@@ -19,11 +19,50 @@ services:
     networks:
       - air-net
 
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    container_name: air-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${AIR_R2_ACCESS_KEY_ID:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${AIR_R2_SECRET_ACCESS_KEY:-minioadmin}
+    volumes:
+      - air_minio_data:/data
+    ports:
+      - "${AIR_MINIO_API_PORT:-9000}:9000"
+      - "${AIR_MINIO_CONSOLE_PORT:-9001}:9001"
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/9000'"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+    networks:
+      - air-net
+
+  minio-init:
+    image: cgr.dev/chainguard/minio:latest
+    container_name: air-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        mc alias set local http://minio:9000 "${AIR_R2_ACCESS_KEY_ID:-minioadmin}" "${AIR_R2_SECRET_ACCESS_KEY:-minioadmin}" &&
+        mc mb --ignore-existing "local/${AIR_R2_BUCKET:-air-r2}"
+    networks:
+      - air-net
+
   air-pageserver:
     build:
       context: .
       dockerfile: Dockerfile.pageserver
     container_name: air-pageserver
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
     environment:
       AIR_MESH_TLS_CA: /run/air-tls/ca.crt
       AIR_MESH_TLS_CERT: /run/air-tls/tls.crt
@@ -34,11 +73,11 @@ services:
       AIR_PAGESERVER_DEBUG: ${AIR_PAGESERVER_DEBUG:-false}
       AIR_INTERNAL_TOKEN: ${AIR_INTERNAL_TOKEN:?Set a unique internal token}
       AIR_MASTER_KEY_HEX: ${AIR_MASTER_KEY_HEX:?Set a shared 32-byte master key encoded as hex}
-      AIR_R2_ENDPOINT: ${AIR_R2_ENDPOINT:-}
-      AIR_R2_BUCKET: ${AIR_R2_BUCKET:-}
-      AIR_R2_ACCESS_KEY_ID: ${AIR_R2_ACCESS_KEY_ID:-}
-      AIR_R2_SECRET_ACCESS_KEY: ${AIR_R2_SECRET_ACCESS_KEY:-}
-      AIR_R2_REGION: ${AIR_R2_REGION:-auto}
+      AIR_R2_ENDPOINT: ${AIR_R2_ENDPOINT:-http://minio:9000}
+      AIR_R2_BUCKET: ${AIR_R2_BUCKET:-air-r2}
+      AIR_R2_ACCESS_KEY_ID: ${AIR_R2_ACCESS_KEY_ID:-minioadmin}
+      AIR_R2_SECRET_ACCESS_KEY: ${AIR_R2_SECRET_ACCESS_KEY:-minioadmin}
+      AIR_R2_REGION: ${AIR_R2_REGION:-us-east-1}
     volumes:
       - air_pageserver_data:/var/lib/air-pageserver
       - "${AIR_PAGESERVER_TLS_DIR:?Set the service certificate directory}:/run/air-tls:ro"
@@ -61,6 +100,8 @@ services:
         condition: service_healthy
       air-pageserver:
         condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
     environment:
       AIR_MESH_TLS_CA: /run/air-tls/ca.crt
       AIR_MESH_TLS_CERT: /run/air-tls/tls.crt
@@ -81,11 +122,11 @@ services:
       AIR_MASTER_KEY_HEX: ${AIR_MASTER_KEY_HEX:?Set a shared 32-byte master key encoded as hex}
       AIR_BOOTSTRAP_API_KEY: ${AIR_BOOTSTRAP_API_KEY:-}
       AIR_BOOTSTRAP_ACCOUNT_ID: ${AIR_BOOTSTRAP_ACCOUNT_ID:-acct_default}
-      AIR_R2_ENDPOINT: ${AIR_R2_ENDPOINT:-}
-      AIR_R2_BUCKET: ${AIR_R2_BUCKET:-}
-      AIR_R2_ACCESS_KEY_ID: ${AIR_R2_ACCESS_KEY_ID:-}
-      AIR_R2_SECRET_ACCESS_KEY: ${AIR_R2_SECRET_ACCESS_KEY:-}
-      AIR_R2_REGION: ${AIR_R2_REGION:-auto}
+      AIR_R2_ENDPOINT: ${AIR_R2_ENDPOINT:-http://minio:9000}
+      AIR_R2_BUCKET: ${AIR_R2_BUCKET:-air-r2}
+      AIR_R2_ACCESS_KEY_ID: ${AIR_R2_ACCESS_KEY_ID:-minioadmin}
+      AIR_R2_SECRET_ACCESS_KEY: ${AIR_R2_SECRET_ACCESS_KEY:-minioadmin}
+      AIR_R2_REGION: ${AIR_R2_REGION:-us-east-1}
       AIR_IDLE_TIMEOUT: ${AIR_IDLE_TIMEOUT:-}
       AIR_EVICT_ON_SUSPEND: ${AIR_EVICT_ON_SUSPEND:-true}
     volumes:
@@ -181,6 +222,7 @@ services:
 
 volumes:
   air_meta_pg_data:
+  air_minio_data:
   air_pageserver_data:
   air_server_data:
   air_read_engine_data:

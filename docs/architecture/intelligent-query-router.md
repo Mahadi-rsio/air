@@ -12,6 +12,10 @@ The AIR Gateway router (`internal/gateway/capability_registry.go`, `sql_ast.go`,
    - Only `FULL_SUPPORT` queries are eligible for read-engine execution; `PARTIAL_SUPPORT` and `UNSUPPORTED` safely fall back to PostgreSQL.
 3. **LSN & Session Consistency (`sql_router.go`, `pooler.go`)**:
    - Enforces read-your-writes consistency (`ReadEngineLSN >= SessionWriteLSN`), session pinning (`st.sessionPinned`), transaction state (`txStatus == 'I'`), and read-engine circuit breaker health.
+   - `air-gateway` authenticates PG-wire connections to `air-read-engine` using `AIR_INTERNAL_TOKEN` (`PoolManager.SetInternalToken`), and updates `readEngineLSN` monotonically via `UpdateReadEngineLSN` on both push LSN stream updates and on-demand LSN probes.
 4. **Streaming & No-Retry-After-Partial-Rows (`pooler.go`)**:
    - `relayReadBackendBatch` buffers up to `readFallbackBufferCap` (1 MiB) before flushing to the client.
    - Pre-stream errors allow transparent PostgreSQL fallback; once streaming begins (`streamStarted == true`), errors are forwarded directly to the client and PostgreSQL is never retried.
+5. **Query Metering Attribution (`metering.go`, `pooler.go`)**:
+   - Queries served by `air-read-engine` record their SQL query type (e.g., `SELECT`) and count toward `read_queries`.
+   - Any query routed to `air-server` (primary) — including writes, DDL, and read queries that fall back to primary — is normalized via `PrimaryQueryType` (`PRIMARY` for non-write types) and counted toward `write_queries`.
