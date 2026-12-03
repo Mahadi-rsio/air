@@ -433,6 +433,8 @@ type pgVTabCursor struct {
 	pageBatchPtr  *[]byte
 	prefetchStart uint32
 	prefetchCount uint32
+	budget        *QueryMemoryBudget
+	batchMemBytes int64
 }
 
 type queryExecContext struct {
@@ -504,8 +506,8 @@ func getActiveQueryContext(db unsafe.Pointer) *queryExecContext {
 // RegisterAirPGModule registers the read-only "air_pg" SQLite virtual table module
 // on this SQLiteConn.
 func (c *SQLiteConn) RegisterAirPGModule() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.lockUninterruptible()
+	defer c.unlock()
 	if c.db == nil {
 		return fmt.Errorf("sqlite connection closed")
 	}
@@ -517,8 +519,8 @@ func (c *SQLiteConn) RegisterAirPGModule() error {
 }
 
 func (c *SQLiteConn) registerPGCollations() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.lockUninterruptible()
+	defer c.unlock()
 	if c.db == nil {
 		return fmt.Errorf("sqlite connection closed")
 	}
@@ -841,6 +843,8 @@ func (cur *pgVTabCursor) resetResources() {
 		cur.snap = nil
 		cur.ownsSnap = false
 	}
+	cur.releaseBatchMemory()
+	cur.budget = nil
 	cur.ctx = nil
 	cur.indexScanDone = false
 	cur.neededCols = cur.neededCols[:0]
@@ -859,6 +863,13 @@ func (cur *pgVTabCursor) resetResources() {
 	if cur.pageBatchPtr != nil {
 		seqPageBatchPool.Put(cur.pageBatchPtr)
 		cur.pageBatchPtr = nil
+	}
+}
+
+func (cur *pgVTabCursor) releaseBatchMemory() {
+	if cur.budget != nil && cur.batchMemBytes > 0 {
+		cur.budget.ReleaseBytes(cur.batchMemBytes)
+		cur.batchMemBytes = 0
 	}
 }
 
@@ -1087,6 +1098,10 @@ func (cur *pgVTabCursor) decodeHeapTupleColumns(_ context.Context, tup []byte, t
 }
 
 func (cur *pgVTabCursor) loadNextBatch(ctx context.Context) error {
+	cur.releaseBatchMemory()
+	if cur.budget == nil {
+		cur.budget = MemoryBudgetFromContext(ctx)
+	}
 	cur.rows = cur.rows[:0]
 	cur.numRows = 0
 	cur.pageRowIdx = 0
@@ -1137,6 +1152,17 @@ func (cur *pgVTabCursor) loadNextBatch(ctx context.Context) error {
 		if !ok {
 			cur.eof = true
 			return nil
+		}
+		if cur.budget != nil && len(rows) > 0 {
+			const heapValSize = int64(unsafe.Sizeof(HeapVal{}))
+			batchBytes := int64(len(rows)) * heapValSize
+			for j := range rows {
+				batchBytes += int64(len(rows[j].Str)) + int64(len(rows[j].Raw))
+			}
+			if berr := cur.budget.Reserve(batchBytes); berr != nil {
+				return berr
+			}
+			cur.batchMemBytes += batchBytes
 		}
 		cur.rows = rows
 		cur.numRows = n
@@ -1238,6 +1264,17 @@ func (cur *pgVTabCursor) loadNextBatch(ctx context.Context) error {
 			}
 			for j := range cur.rowBuf {
 				cur.rowBuf[j].Materialize()
+			}
+			if cur.budget != nil {
+				const heapValSize = int64(unsafe.Sizeof(HeapVal{}))
+				rowBytes := int64(len(cur.rowBuf)) * heapValSize
+				for j := range cur.rowBuf {
+					rowBytes += int64(len(cur.rowBuf[j].Str)) + int64(len(cur.rowBuf[j].Raw))
+				}
+				if berr := cur.budget.Reserve(rowBytes); berr != nil {
+					return berr
+				}
+				cur.batchMemBytes += rowBytes
 			}
 			vtabRowsMatched.Add(1)
 			cur.actualRows++

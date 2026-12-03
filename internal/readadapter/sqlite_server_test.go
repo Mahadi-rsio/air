@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -79,6 +80,9 @@ INSERT INTO items VALUES (1, 'alpha'), (2, 'beta');
 	psqlBin, err := exec.LookPath("psql")
 	if err != nil {
 		psqlBin = "/usr/bin/psql"
+	}
+	if _, statErr := os.Stat(psqlBin); statErr != nil {
+		t.Skipf("psql binary not found (%s): %v", psqlBin, statErr)
 	}
 	runPSQL := func(sql string) (string, error) {
 		cmd := exec.Command(psqlBin,

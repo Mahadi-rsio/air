@@ -124,6 +124,8 @@ func main() {
 		pools.SetReadEngineEndpoint(cfg.ReadEngineHost, cfg.ReadEngineSockDir, cfg.ReadEnginePort)
 	}
 	var reGRPC *gateway.ReadEngineGRPCClient
+	lsnWatchCtx, lsnWatchCancel := context.WithCancel(context.Background())
+	defer lsnWatchCancel()
 	if cfg.ReadEngineGRPCAddr != "" {
 		var reErr error
 		reGRPC, reErr = gateway.NewReadEngineGRPCClient(cfg.ReadEngineGRPCAddr, cfg.InternalToken)
@@ -134,6 +136,7 @@ func main() {
 				cfg.ReadEnginePort = int(h.GetPgPort())
 				pools.SetReadEngineEndpoint(cfg.ReadEngineHost, cfg.ReadEngineSockDir, cfg.ReadEnginePort)
 			}
+			reGRPC.StartLSNWatcher(lsnWatchCtx, pools.UpdateTenantReadEngineLSN)
 			log.Printf("[air-gateway] connected to air-read-engine via gRPC (%s)", cfg.ReadEngineGRPCAddr)
 		}
 	}
@@ -151,7 +154,12 @@ func main() {
 		}
 	}
 	cancelReg := gateway.NewCancelRegistry()
+	cancelReg.SetNodeID(cfg.GatewayNodeID)
 	cancelRouter := gateway.NewCancelRouter(cancelReg, cfg.InternalToken, cfg.GatewayPeers, cfg.GatewayDiscoveryHost, cfg.PeerAdminPort)
+	cancelRouter.SetNodeID(cfg.GatewayNodeID)
+	if cfg.AdminGRPCAddr != "" && cfg.GatewayNodeID != 0 {
+		cancelRouter.SetNodePeer(cfg.GatewayNodeID, cfg.AdminGRPCAddr)
+	}
 	defer cancelRouter.Close()
 
 	discovery, err := gateway.NewTenantDiscovery(cfg)
@@ -267,6 +275,8 @@ func main() {
 		_ = ln.Close()
 	}()
 
+	preAuthLimiter := gateway.NewIPTokenBucketLimiter(cfg.PreAuthRatePerSec, cfg.PreAuthBurst, cfg.PreAuthMaxTrackedIPs)
+	rejector := newRejectorPool(8, 256)
 	var clientsWG sync.WaitGroup
 	for running.Load() {
 		conn, err := ln.Accept()
@@ -279,10 +289,12 @@ func main() {
 		if tc, ok := conn.(*net.TCPConn); ok {
 			_ = tc.SetNoDelay(true)
 		}
+		if preAuthLimiter != nil && conn.RemoteAddr() != nil && !preAuthLimiter.Allow(conn.RemoteAddr().String()) {
+			rejector.Enqueue(conn)
+			continue
+		}
 		if !metrics.TryAcquireGlobal() {
-			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
-			_, _ = conn.Write(gateway.BuildErrorResponse("FATAL", "53300", "sorry, too many clients already (gateway global connection limit reached)"))
-			_ = conn.Close()
+			rejector.Enqueue(conn)
 			continue
 		}
 		clientsWG.Add(1)
@@ -293,6 +305,7 @@ func main() {
 	}
 
 	log.Println("[air-gateway] shutting down, draining active client sessions...")
+	rejector.CloseAndWait()
 	done := make(chan struct{})
 	go func() {
 		clientsWG.Wait()
@@ -343,4 +356,53 @@ func runMeteringReconcileCLI(args []string) {
 		log.Fatalf("[air-gateway] metering reconcile failed: %v", err)
 	}
 	fmt.Println(gateway.MarshalLegacyReport(reports))
+}
+
+// rejectorPool asynchronously writes 53300 FATAL error responses and closes rejected
+// client sockets outside the Accept() loop using a bounded worker pool.
+type rejectorPool struct {
+	ch        chan net.Conn
+	wg        sync.WaitGroup
+	closeOnce sync.Once
+}
+
+func newRejectorPool(workers, queueSize int) *rejectorPool {
+	if workers <= 0 {
+		workers = 4
+	}
+	if queueSize <= 0 {
+		queueSize = 64
+	}
+	rp := &rejectorPool{
+		ch: make(chan net.Conn, queueSize),
+	}
+	for i := 0; i < workers; i++ {
+		rp.wg.Add(1)
+		go func() {
+			defer rp.wg.Done()
+			errPkt := gateway.BuildErrorResponse("FATAL", "53300", "sorry, too many clients already (gateway global connection limit reached)")
+			for conn := range rp.ch {
+				_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+				_, _ = conn.Write(errPkt)
+				_ = conn.Close()
+			}
+		}()
+	}
+	return rp
+}
+
+func (rp *rejectorPool) Enqueue(conn net.Conn) {
+	select {
+	case rp.ch <- conn:
+	default:
+		// Queue saturated: drop immediately without blocking Accept().
+		_ = conn.Close()
+	}
+}
+
+func (rp *rejectorPool) CloseAndWait() {
+	rp.closeOnce.Do(func() {
+		close(rp.ch)
+	})
+	rp.wg.Wait()
 }

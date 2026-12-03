@@ -98,6 +98,47 @@ func (c *ReadEngineGRPCClient) SyncTenant(ctx context.Context, tenantID, sql, ls
 	})
 }
 
+// StartLSNWatcher subscribes to WatchTenantLSNs on air-read-engine and invokes onUpdate
+// whenever a tenant's replay/synced LSN advances, reconnecting with backoff on stream errors.
+func (c *ReadEngineGRPCClient) StartLSNWatcher(ctx context.Context, onUpdate func(tenantID string, lsn uint64)) {
+	if c == nil || c.client == nil || onUpdate == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	go func() {
+		backoff := 100 * time.Millisecond
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			stream, err := c.client.WatchTenantLSNs(c.withAuth(ctx), &pb.ReadEngineEmpty{})
+			if err != nil {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(backoff):
+				}
+				if backoff < 2*time.Second {
+					backoff *= 2
+				}
+				continue
+			}
+			backoff = 100 * time.Millisecond
+			for {
+				upd, rerr := stream.Recv()
+				if rerr != nil {
+					break
+				}
+				if upd != nil && upd.GetTenantId() != "" && upd.GetLsn() > 0 {
+					onUpdate(upd.GetTenantId(), upd.GetLsn())
+				}
+			}
+		}
+	}()
+}
+
 // Close closes the gRPC client connection.
 func (c *ReadEngineGRPCClient) Close() error {
 	if c.conn == nil {

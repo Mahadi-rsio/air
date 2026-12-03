@@ -11,6 +11,13 @@ service ReadEngineService {
   rpc DeleteTenant(ReadEngineTenantRequest) returns (ReadEngineStatusResponse);
   rpc ListTenants(ReadEngineEmpty) returns (ReadEngineListTenantsResponse);
   rpc SyncTenant(SyncTenantRequest) returns (ReadEngineStatusResponse);
+  rpc WatchTenantLSNs(ReadEngineEmpty) returns (stream TenantLSNUpdate);
+}
+
+message TenantLSNUpdate {
+  string tenant_id = 1;
+  uint64 lsn = 2;
+  int64 timestamp_unix_ns = 3;
 }
 
 message ReadEngineEmpty {}

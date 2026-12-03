@@ -128,7 +128,7 @@ func (a *Adapter) validateGeneration(tenantID, generation string) error {
 		return fmt.Errorf("%w: empty generation", ErrStaleGeneration)
 	}
 	activeGen := a.backend.GetTenantGeneration(tenantID)
-	if activeGen != "" && activeGen != generation {
+	if activeGen == "" || activeGen != generation {
 		return fmt.Errorf("%w: active=%s requested=%s", ErrStaleGeneration, activeGen, generation)
 	}
 	return nil

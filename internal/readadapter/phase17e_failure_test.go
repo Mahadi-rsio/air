@@ -73,6 +73,9 @@ func TestPhase17E_FailureRecovery_StorageOutageAndClientDisconnect(t *testing.T)
 		t.Fatal(err)
 	}
 	defer srv.Stop()
+	if err := srv.EnsureTenantDB(tid); err != nil {
+		t.Fatal(err)
+	}
 
 	// 1. Inject storage outage -> query must return explicit error (no panic, no hang, no leaked budget/slots)
 	fb.fail.Store(true)

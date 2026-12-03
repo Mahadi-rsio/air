@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -333,9 +334,12 @@ func (g *GatewayLifecycle) DrainInstance(ctx context.Context, opID string, timeo
 type CancelRouter struct {
 	local         *CancelRegistry
 	internalToken string
+	nodeID        uint16
+	nodePeers     map[uint16]string
 	peers         []string
 	discoveryHost string
 	peerPort      int
+	cancelLimiter *IPTokenBucketLimiter
 	mu            sync.Mutex
 	conns         map[string]*grpc.ClientConn
 }
@@ -345,14 +349,77 @@ func NewCancelRouter(local *CancelRegistry, internalToken string, peers []string
 	if peerPort <= 0 {
 		peerPort = 9093
 	}
-	return &CancelRouter{
+	var nodeID uint16
+	if local != nil {
+		// Only adopt local's nodeID if explicitly configured (>1) or keep 0 when unset
+		// so legacy SetPeers-only tests retain peer-list fallback when nodePeers is empty.
+		if id := local.NodeID(); id > 1 {
+			nodeID = id
+		}
+	}
+	cr := &CancelRouter{
 		local:         local,
 		internalToken: internalToken,
-		peers:         append([]string(nil), peers...),
+		nodeID:        nodeID,
+		nodePeers:     make(map[uint16]string),
 		discoveryHost: strings.TrimSpace(discoveryHost),
 		peerPort:      peerPort,
+		cancelLimiter: NewIPTokenBucketLimiter(50, 64, 16384),
 		conns:         make(map[string]*grpc.ClientConn),
 	}
+	for _, entry := range peers {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if eq := strings.IndexByte(entry, '='); eq > 0 {
+			idStr := strings.TrimSpace(entry[:eq])
+			addr := strings.TrimSpace(entry[eq+1:])
+			if parsed, err := strconv.Atoi(idStr); err == nil && parsed > 0 && parsed <= 0xFFF && addr != "" {
+				cr.nodePeers[uint16(parsed)] = addr
+				cr.peers = append(cr.peers, addr)
+				continue
+			}
+		}
+		cr.peers = append(cr.peers, entry)
+	}
+	return cr
+}
+
+// SetNodeID sets this Gateway's 12-bit node ID for O(1) CancelRouter self-routing.
+func (cr *CancelRouter) SetNodeID(nodeID uint16) {
+	if cr == nil {
+		return
+	}
+	cr.mu.Lock()
+	cr.nodeID = nodeID & 0xFFF
+	cr.mu.Unlock()
+}
+
+// SetNodePeer maps a remote 12-bit gateway nodeID to its private mesh gRPC address for O(1) forwarding.
+func (cr *CancelRouter) SetNodePeer(nodeID uint16, addr string) {
+	if cr == nil {
+		return
+	}
+	id := nodeID & 0xFFF
+	cr.mu.Lock()
+	if cr.nodePeers == nil {
+		cr.nodePeers = make(map[uint16]string)
+	}
+	if addr == "" {
+		delete(cr.nodePeers, id)
+	} else {
+		cr.nodePeers[id] = addr
+	}
+	cr.mu.Unlock()
+}
+
+// AllowCancel enforces the bounded per-IP token bucket for incoming CancelRequests.
+func (cr *CancelRouter) AllowCancel(remoteAddr string) bool {
+	if cr == nil || cr.cancelLimiter == nil {
+		return true
+	}
+	return cr.cancelLimiter.Allow(remoteAddr)
 }
 
 // SetPeers updates the static peer list dynamically (useful in tests or peer refresh).
@@ -370,25 +437,43 @@ func (cr *CancelRouter) CancelLocal(gwPID, gwSecret uint32) bool {
 	sessionFound := cr.local.CancelSession(gwPID, gwSecret)
 	target, targetFound := cr.local.Lookup(gwPID, gwSecret)
 	if targetFound && target.Port > 0 {
-		sendBackendCancel(target.Host, target.SockDir, target.Port, target.BackendPID, target.BackendSecret, target.TLS)
+		if target.IsPGBackend {
+			sendBackendCancelPG(target.Host, target.SockDir, target.Port, target.BackendPID, target.BackendSecret, target.TLS)
+		} else {
+			sendBackendCancel(target.Host, target.SockDir, target.Port, target.BackendPID, target.BackendSecret, target.TLS)
+		}
 		return true
 	}
 	return sessionFound
 }
 
-// ForwardCancel attempts local cancellation first, then forwards to peer Gateways over the private mesh.
+// ForwardCancel routes CancelRequest in O(1) using gwPID[31:20] (nodeID) when known,
+// falling back to the peer list only if targetNodeID is not registered in nodePeers.
 func (cr *CancelRouter) ForwardCancel(ctx context.Context, gwPID, gwSecret uint32) bool {
+	targetNodeID := uint16(gwPID >> 20)
+	cr.mu.Lock()
+	localNodeID := cr.nodeID
+	directPeer := cr.nodePeers[targetNodeID]
+	cr.mu.Unlock()
+
+	if localNodeID != 0 && targetNodeID == localNodeID {
+		return cr.CancelLocal(gwPID, gwSecret)
+	}
 	if cr.CancelLocal(gwPID, gwSecret) {
 		return true
-	}
-	peers := cr.resolvePeers(ctx)
-	if len(peers) == 0 {
-		return false
 	}
 	if ctx == nil {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
+	}
+	if directPeer != "" {
+		ok, err := cr.sendPeerCancel(ctx, directPeer, gwPID, gwSecret)
+		return err == nil && ok
+	}
+	peers := cr.resolvePeers(ctx)
+	if len(peers) == 0 {
+		return false
 	}
 	for _, addr := range peers {
 		ok, err := cr.sendPeerCancel(ctx, addr, gwPID, gwSecret)
@@ -503,11 +588,14 @@ type gatewayMeshService struct {
 
 func (s *gatewayMeshService) authorize(ctx context.Context) error {
 	if s.internalToken == "" {
-		return nil
+		if insecureNoInternalTokenAllowed() {
+			return nil
+		}
+		return status.Error(codes.Unauthenticated, "internal token not configured")
 	}
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
-		return status.Error(codes.PermissionDenied, "unauthorized")
+		return status.Error(codes.Unauthenticated, "unauthorized")
 	}
 	for _, key := range []string{"x-air-internal-token", "x-internal-token"} {
 		for _, v := range md.Get(key) {
@@ -516,7 +604,7 @@ func (s *gatewayMeshService) authorize(ctx context.Context) error {
 			}
 		}
 	}
-	return status.Error(codes.PermissionDenied, "unauthorized")
+	return status.Error(codes.Unauthenticated, "unauthorized")
 }
 
 func (s *gatewayMeshService) ForwardCancel(ctx context.Context, req *MeshCancelRequest) (*MeshCancelResponse, error) {

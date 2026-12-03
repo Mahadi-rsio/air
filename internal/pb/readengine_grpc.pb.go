@@ -23,8 +23,9 @@ const (
 	ReadEngineService_EnsureTenant_FullMethodName   = "/air.readengine.v1.ReadEngineService/EnsureTenant"
 	ReadEngineService_GetTenantRoute_FullMethodName = "/air.readengine.v1.ReadEngineService/GetTenantRoute"
 	ReadEngineService_DeleteTenant_FullMethodName   = "/air.readengine.v1.ReadEngineService/DeleteTenant"
-	ReadEngineService_ListTenants_FullMethodName    = "/air.readengine.v1.ReadEngineService/ListTenants"
-	ReadEngineService_SyncTenant_FullMethodName     = "/air.readengine.v1.ReadEngineService/SyncTenant"
+	ReadEngineService_ListTenants_FullMethodName     = "/air.readengine.v1.ReadEngineService/ListTenants"
+	ReadEngineService_SyncTenant_FullMethodName      = "/air.readengine.v1.ReadEngineService/SyncTenant"
+	ReadEngineService_WatchTenantLSNs_FullMethodName = "/air.readengine.v1.ReadEngineService/WatchTenantLSNs"
 )
 
 // ReadEngineServiceClient is the client API for ReadEngineService service.
@@ -37,6 +38,7 @@ type ReadEngineServiceClient interface {
 	DeleteTenant(ctx context.Context, in *ReadEngineTenantRequest, opts ...grpc.CallOption) (*ReadEngineStatusResponse, error)
 	ListTenants(ctx context.Context, in *ReadEngineEmpty, opts ...grpc.CallOption) (*ReadEngineListTenantsResponse, error)
 	SyncTenant(ctx context.Context, in *SyncTenantRequest, opts ...grpc.CallOption) (*ReadEngineStatusResponse, error)
+	WatchTenantLSNs(ctx context.Context, in *ReadEngineEmpty, opts ...grpc.CallOption) (grpc.ServerStreamingClient[TenantLSNUpdate], error)
 }
 
 type readEngineServiceClient struct {
@@ -107,6 +109,25 @@ func (c *readEngineServiceClient) SyncTenant(ctx context.Context, in *SyncTenant
 	return out, nil
 }
 
+func (c *readEngineServiceClient) WatchTenantLSNs(ctx context.Context, in *ReadEngineEmpty, opts ...grpc.CallOption) (grpc.ServerStreamingClient[TenantLSNUpdate], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &ReadEngineService_ServiceDesc.Streams[0], ReadEngineService_WatchTenantLSNs_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ReadEngineEmpty, TenantLSNUpdate]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// ReadEngineService_WatchTenantLSNsClient is the client stream type for WatchTenantLSNs.
+type ReadEngineService_WatchTenantLSNsClient = grpc.ServerStreamingClient[TenantLSNUpdate]
+
 // ReadEngineServiceServer is the server API for ReadEngineService service.
 // All implementations must embed UnimplementedReadEngineServiceServer
 // for forward compatibility.
@@ -117,8 +138,12 @@ type ReadEngineServiceServer interface {
 	DeleteTenant(context.Context, *ReadEngineTenantRequest) (*ReadEngineStatusResponse, error)
 	ListTenants(context.Context, *ReadEngineEmpty) (*ReadEngineListTenantsResponse, error)
 	SyncTenant(context.Context, *SyncTenantRequest) (*ReadEngineStatusResponse, error)
+	WatchTenantLSNs(*ReadEngineEmpty, grpc.ServerStreamingServer[TenantLSNUpdate]) error
 	mustEmbedUnimplementedReadEngineServiceServer()
 }
+
+// ReadEngineService_WatchTenantLSNsServer is the server stream type for WatchTenantLSNs.
+type ReadEngineService_WatchTenantLSNsServer = grpc.ServerStreamingServer[TenantLSNUpdate]
 
 // UnimplementedReadEngineServiceServer must be embedded to have
 // forward compatible implementations.
@@ -144,6 +169,9 @@ func (UnimplementedReadEngineServiceServer) ListTenants(context.Context, *ReadEn
 }
 func (UnimplementedReadEngineServiceServer) SyncTenant(context.Context, *SyncTenantRequest) (*ReadEngineStatusResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SyncTenant not implemented")
+}
+func (UnimplementedReadEngineServiceServer) WatchTenantLSNs(*ReadEngineEmpty, grpc.ServerStreamingServer[TenantLSNUpdate]) error {
+	return status.Error(codes.Unimplemented, "method WatchTenantLSNs not implemented")
 }
 func (UnimplementedReadEngineServiceServer) mustEmbedUnimplementedReadEngineServiceServer() {}
 func (UnimplementedReadEngineServiceServer) testEmbeddedByValue()                           {}
@@ -274,6 +302,14 @@ func _ReadEngineService_SyncTenant_Handler(srv interface{}, ctx context.Context,
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ReadEngineService_WatchTenantLSNs_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ReadEngineEmpty)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(ReadEngineServiceServer).WatchTenantLSNs(m, &grpc.GenericServerStream[ReadEngineEmpty, TenantLSNUpdate]{ServerStream: stream})
+}
+
 // ReadEngineService_ServiceDesc is the grpc.ServiceDesc for ReadEngineService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -306,6 +342,12 @@ var ReadEngineService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _ReadEngineService_SyncTenant_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "WatchTenantLSNs",
+			Handler:       _ReadEngineService_WatchTenantLSNs_Handler,
+			ServerStreams: true,
+		},
+	},
 	Metadata: "readengine.proto",
 }

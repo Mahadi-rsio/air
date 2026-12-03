@@ -137,6 +137,8 @@ type TenantStats struct {
 	TotalConnections    uint64
 	RejectedConnections uint64
 	Queries             QueryStats
+	lastSeen            time.Time
+	accessSeq           uint64
 }
 
 type UserStats struct {
@@ -146,6 +148,8 @@ type UserStats struct {
 	TotalConnections    uint64
 	RejectedConnections uint64
 	Queries             QueryStats
+	lastSeen            time.Time
+	accessSeq           uint64
 }
 
 // JSONEscape escapes a string for safe embedding in JSON or Prometheus label values.
@@ -183,10 +187,13 @@ func JSONEscape(s string) string {
 // MetricsRegistry is a thread-safe registry for connection limits, error/timeout counters,
 // per-tenant/per-user query metrics, and JSON/Prometheus rendering.
 type MetricsRegistry struct {
-	maxGlobalConns int
-	maxTenantConns int
-	maxUserConns   int
-	startedAt      time.Time
+	maxGlobalConns    int
+	maxTenantConns    int
+	maxUserConns      int
+	maxTrackedTenants int
+	maxTrackedUsers   int
+	statsTTL          time.Duration
+	startedAt         time.Time
 
 	authFailures       atomic.Uint64
 	protocolErrors     atomic.Uint64
@@ -209,23 +216,49 @@ type MetricsRegistry struct {
 	tenants              map[string]*TenantStats
 	users                map[string]*UserStats
 	tenantLimitOverrides map[string]int
+	accessSeq            uint64
 
 	writeGov  *WriteGovernor
 	bufBudget *BufferBudget
 	telemetry *TelemetryStore
 }
 
+const (
+	defaultMaxTrackedTenants = 4096
+	defaultMaxTrackedUsers   = 16384
+	defaultMetricsStatsTTL   = 15 * time.Minute
+)
+
 func NewMetricsRegistry(maxGlobalConns, maxTenantConns, maxUserConns int) *MetricsRegistry {
 	return &MetricsRegistry{
 		maxGlobalConns:       maxGlobalConns,
 		maxTenantConns:       maxTenantConns,
 		maxUserConns:         maxUserConns,
+		maxTrackedTenants:    defaultMaxTrackedTenants,
+		maxTrackedUsers:      defaultMaxTrackedUsers,
+		statsTTL:             defaultMetricsStatsTTL,
 		startedAt:            time.Now(),
 		readEngineLatency:    prom.NewHistogram(nil),
 		tenants:              make(map[string]*TenantStats),
 		users:                make(map[string]*UserStats),
 		tenantLimitOverrides: make(map[string]int),
 	}
+}
+
+// SetCardinalityLimits configures bounded cardinality and idle-entry TTL eviction for per-tenant and per-user stats.
+func (m *MetricsRegistry) SetCardinalityLimits(maxTenants, maxUsers int, ttl time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.maxTrackedTenants = maxTenants
+	m.maxTrackedUsers = maxUsers
+	m.statsTTL = ttl
+}
+
+// TrackedCounts returns the current number of tracked tenant and user entries.
+func (m *MetricsRegistry) TrackedCounts() (tenants, users int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.tenants), len(m.users)
 }
 
 // SetWriteGovernorComponents attaches Phase 20 governor, buffer budget, and telemetry store for metrics export.
@@ -297,53 +330,163 @@ func (m *MetricsRegistry) effectiveTenantLimitLocked(tenantID string) int {
 	return m.maxTenantConns
 }
 
+func (m *MetricsRegistry) nextSeqLocked() uint64 {
+	m.accessSeq++
+	return m.accessSeq
+}
+
+func (m *MetricsRegistry) evictExpiredTenantsLocked(now time.Time) {
+	if m.statsTTL <= 0 {
+		return
+	}
+	for k, t := range m.tenants {
+		if t.ActiveConnections == 0 && !t.lastSeen.IsZero() && now.Sub(t.lastSeen) >= m.statsTTL {
+			delete(m.tenants, k)
+		}
+	}
+}
+
+func (m *MetricsRegistry) evictExpiredUsersLocked(now time.Time) {
+	if m.statsTTL <= 0 {
+		return
+	}
+	for k, u := range m.users {
+		if u.ActiveConnections == 0 && !u.lastSeen.IsZero() && now.Sub(u.lastSeen) >= m.statsTTL {
+			delete(m.users, k)
+		}
+	}
+}
+
+func (m *MetricsRegistry) evictExpiredLocked(now time.Time) {
+	m.evictExpiredTenantsLocked(now)
+	m.evictExpiredUsersLocked(now)
+}
+
+func (m *MetricsRegistry) evictIdleTenantLocked(now time.Time) bool {
+	m.evictExpiredTenantsLocked(now)
+	if m.maxTrackedTenants <= 0 || len(m.tenants) < m.maxTrackedTenants {
+		return true
+	}
+	var victimKey string
+	var victimSeq uint64
+	found := false
+	for k, t := range m.tenants {
+		if t.ActiveConnections != 0 {
+			continue
+		}
+		if !found || t.accessSeq < victimSeq {
+			found = true
+			victimKey = k
+			victimSeq = t.accessSeq
+		}
+	}
+	if !found {
+		return false
+	}
+	delete(m.tenants, victimKey)
+	return true
+}
+
+func (m *MetricsRegistry) evictIdleUserLocked(now time.Time) bool {
+	m.evictExpiredUsersLocked(now)
+	if m.maxTrackedUsers <= 0 || len(m.users) < m.maxTrackedUsers {
+		return true
+	}
+	var victimKey string
+	var victimSeq uint64
+	found := false
+	for k, u := range m.users {
+		if u.ActiveConnections != 0 {
+			continue
+		}
+		if !found || u.accessSeq < victimSeq {
+			found = true
+			victimKey = k
+			victimSeq = u.accessSeq
+		}
+	}
+	if !found {
+		return false
+	}
+	delete(m.users, victimKey)
+	return true
+}
+
 func (m *MetricsRegistry) TryAcquireTenantUser(tenantID, user string) error {
+	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	t, ok := m.tenants[tenantID]
-	if !ok {
-		t = &TenantStats{TenantID: tenantID}
-		m.tenants[tenantID] = t
-	}
-
+	t := m.tenants[tenantID]
 	ukey := userKey(tenantID, user)
-	u, ok := m.users[ukey]
-	if !ok {
-		u = &UserStats{TenantID: tenantID, User: user}
-		m.users[ukey] = u
-	}
+	u := m.users[ukey]
 
 	tLimit := m.effectiveTenantLimitLocked(tenantID)
-	if tLimit > 0 && t.ActiveConnections >= int64(tLimit) {
+	if tLimit > 0 && t != nil && t.ActiveConnections >= int64(tLimit) {
 		t.RejectedConnections++
-		u.RejectedConnections++
+		if u != nil {
+			u.RejectedConnections++
+		}
 		m.rejectedGlobalConns++
 		return fmt.Errorf("too many client connections for tenant %q (limit=%d)", tenantID, tLimit)
 	}
 
-	if m.maxUserConns > 0 && u.ActiveConnections >= int64(m.maxUserConns) {
-		t.RejectedConnections++
+	if m.maxUserConns > 0 && u != nil && u.ActiveConnections >= int64(m.maxUserConns) {
+		if t != nil {
+			t.RejectedConnections++
+		}
 		u.RejectedConnections++
 		m.rejectedGlobalConns++
 		return fmt.Errorf("too many client connections for user %q on tenant %q (limit=%d)", user, tenantID, m.maxUserConns)
 	}
 
+	if t == nil {
+		if m.maxTrackedTenants > 0 && len(m.tenants) >= m.maxTrackedTenants && !m.evictIdleTenantLocked(now) {
+			m.rejectedGlobalConns++
+			return fmt.Errorf("metrics tenant tracking capacity reached (limit=%d)", m.maxTrackedTenants)
+		}
+		t = &TenantStats{TenantID: tenantID}
+	}
+	if u == nil {
+		if m.maxTrackedUsers > 0 && len(m.users) >= m.maxTrackedUsers && !m.evictIdleUserLocked(now) {
+			m.rejectedGlobalConns++
+			return fmt.Errorf("metrics user tracking capacity reached (limit=%d)", m.maxTrackedUsers)
+		}
+		u = &UserStats{TenantID: tenantID, User: user}
+	}
+
+	m.tenants[tenantID] = t
+	m.users[ukey] = u
+
 	t.ActiveConnections++
 	t.TotalConnections++
+	t.lastSeen = now
+	t.accessSeq = m.nextSeqLocked()
+
 	u.ActiveConnections++
 	u.TotalConnections++
+	u.lastSeen = now
+	u.accessSeq = m.nextSeqLocked()
 	return nil
 }
 
 func (m *MetricsRegistry) ReleaseTenantUser(tenantID, user string) {
+	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if t, ok := m.tenants[tenantID]; ok && t.ActiveConnections > 0 {
-		t.ActiveConnections--
+	if t, ok := m.tenants[tenantID]; ok {
+		if t.ActiveConnections > 0 {
+			t.ActiveConnections--
+		}
+		t.lastSeen = now
+		t.accessSeq = m.nextSeqLocked()
 	}
-	if u, ok := m.users[userKey(tenantID, user)]; ok && u.ActiveConnections > 0 {
-		u.ActiveConnections--
+	if u, ok := m.users[userKey(tenantID, user)]; ok {
+		if u.ActiveConnections > 0 {
+			u.ActiveConnections--
+		}
+		u.lastSeen = now
+		u.accessSeq = m.nextSeqLocked()
 	}
 }
 
@@ -364,26 +507,35 @@ func (m *MetricsRegistry) GetTenantClientLimit(tenantID string) int {
 }
 
 func (m *MetricsRegistry) RecordQuery(tenantID, user string, durationUs, poolWaitUs, bytesIn, bytesOut, rowsReturned, dataRowBytes uint64, hadErr bool, count uint64) {
-	ts := time.Now().UnixMilli()
+	now := time.Now()
+	ts := now.UnixMilli()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	m.globalQueries.Record(durationUs, poolWaitUs, bytesIn, bytesOut, rowsReturned, dataRowBytes, hadErr, count, ts)
 
 	t, ok := m.tenants[tenantID]
-	if !ok {
+	if !ok && (m.maxTrackedTenants <= 0 || len(m.tenants) < m.maxTrackedTenants || m.evictIdleTenantLocked(now)) {
 		t = &TenantStats{TenantID: tenantID}
 		m.tenants[tenantID] = t
 	}
-	t.Queries.Record(durationUs, poolWaitUs, bytesIn, bytesOut, rowsReturned, dataRowBytes, hadErr, count, ts)
+	if t != nil {
+		t.Queries.Record(durationUs, poolWaitUs, bytesIn, bytesOut, rowsReturned, dataRowBytes, hadErr, count, ts)
+		t.lastSeen = now
+		t.accessSeq = m.nextSeqLocked()
+	}
 
 	ukey := userKey(tenantID, user)
 	u, ok := m.users[ukey]
-	if !ok {
+	if !ok && (m.maxTrackedUsers <= 0 || len(m.users) < m.maxTrackedUsers || m.evictIdleUserLocked(now)) {
 		u = &UserStats{TenantID: tenantID, User: user}
 		m.users[ukey] = u
 	}
-	u.Queries.Record(durationUs, poolWaitUs, bytesIn, bytesOut, rowsReturned, dataRowBytes, hadErr, count, ts)
+	if u != nil {
+		u.Queries.Record(durationUs, poolWaitUs, bytesIn, bytesOut, rowsReturned, dataRowBytes, hadErr, count, ts)
+		u.lastSeen = now
+		u.accessSeq = m.nextSeqLocked()
+	}
 }
 
 func (m *MetricsRegistry) ToJSON(poolSnaps []PoolTenantSnapshot, tenantFilter, userFilter string) string {
@@ -392,8 +544,10 @@ func (m *MetricsRegistry) ToJSON(poolSnaps []PoolTenantSnapshot, tenantFilter, u
 		pmap[ps.TenantID] = ps
 	}
 
+	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.evictExpiredLocked(now)
 
 	uptimeS := int64(time.Since(m.startedAt).Seconds())
 	var b strings.Builder
@@ -459,8 +613,10 @@ func emitUserCounter(b *strings.Builder, name, help string, users map[string]*Us
 }
 
 func (m *MetricsRegistry) ToPrometheus(poolSnaps []PoolTenantSnapshot) string {
+	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.evictExpiredLocked(now)
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "# HELP air_gateway_connections_active Active client connections\n# TYPE air_gateway_connections_active gauge\nair_gateway_connections_active %d\n", m.activeGlobalConns)

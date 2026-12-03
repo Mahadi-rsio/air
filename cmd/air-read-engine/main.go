@@ -22,6 +22,7 @@ import (
 	"github.com/Mahadi-rsio/air/internal/meshtransport"
 	"github.com/Mahadi-rsio/air/internal/pb"
 	"github.com/Mahadi-rsio/air/internal/readadapter"
+	"github.com/Mahadi-rsio/air/internal/tenant"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -39,6 +40,8 @@ type Config struct {
 	PageserverSocket        string
 	PageserverGRPCAddr      string
 	PageserverInternalToken string
+	EnforceAuth             bool
+	AllowInsecureNoAuth     bool
 	CacheDir                string
 	MetricsAddr             string
 	Debug                   bool
@@ -105,6 +108,8 @@ func loadConfig(args []string) Config {
 	fs.StringVar(&cfg.PageserverSocket, "pageserver-socket", envOr("AIR_PAGESERVER_SOCKET", ""), "AIR Pageserver Unix socket path for native zero-sync storage reads")
 	fs.StringVar(&cfg.PageserverGRPCAddr, "pageserver-grpc-addr", envOr("AIR_PAGESERVER_GRPC_ADDR", ""), "Standalone AIR Pageserver gRPC address")
 	fs.StringVar(&cfg.PageserverInternalToken, "internal-token", envOr("AIR_INTERNAL_TOKEN", ""), "Shared internal token for Pageserver gRPC auth")
+	fs.BoolVar(&cfg.EnforceAuth, "enforce-auth", envBoolOr("AIR_ENFORCE_READ_ENGINE_AUTH", false), "Require internal token authentication on PG-wire connections")
+	fs.BoolVar(&cfg.AllowInsecureNoAuth, "allow-insecure-no-auth", envBoolOr("AIR_ALLOW_INSECURE_NO_AUTH", false), "Allow unauthenticated gRPC when AIR_INTERNAL_TOKEN is empty (dev/test only)")
 	fs.StringVar(&cfg.CacheDir, "cache-dir", envOr("AIR_READ_ENGINE_CACHE_DIR", ""), "Optional local NVMe L2 page cache directory")
 	fs.StringVar(&cfg.MetricsAddr, "metrics-addr", envOr("AIR_READ_ENGINE_METRICS_ADDR", "[::]:9102"), "Optional HTTP /metrics listen address")
 	fs.BoolVar(&cfg.Debug, "debug", envBoolOr("AIR_READ_ENGINE_DEBUG", false), "Enable verbose debug logging")
@@ -181,6 +186,8 @@ func NewSharedReadEngine(cfg Config) (*SharedReadEngine, error) {
 		PageserverSocket:        cfg.PageserverSocket,
 		PageserverGRPCAddr:      cfg.PageserverGRPCAddr,
 		PageserverInternalToken: cfg.PageserverInternalToken,
+		InternalToken:           cfg.PageserverInternalToken,
+		EnforceAuth:             cfg.EnforceAuth,
 		CacheDir:                cfg.CacheDir,
 		CacheKB:                 parseMemoryToKB(cfg.SharedBuffers, 16384),
 		GlobalMemoryLimitBytes:  globalExecLimit,
@@ -242,13 +249,18 @@ func (re *SharedReadEngine) DeleteTenantDB(tenantID string) error {
 
 type readEngineGRPCServer struct {
 	pb.UnimplementedReadEngineServiceServer
-	re            *SharedReadEngine
-	internalToken string
+	re                  *SharedReadEngine
+	internalToken       string
+	allowInsecureNoAuth bool
+	shutdownCh          chan struct{}
 }
 
 func (s *readEngineGRPCServer) authorize(ctx context.Context) error {
 	if s.internalToken == "" {
-		return nil
+		if s.allowInsecureNoAuth {
+			return nil
+		}
+		return status.Error(codes.Unauthenticated, "read-engine internal token not configured")
 	}
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
@@ -291,6 +303,22 @@ func (s *readEngineGRPCServer) authUnaryInterceptor(
 	return resp, err
 }
 
+func (s *readEngineGRPCServer) authStreamInterceptor(
+	srv any,
+	ss grpc.ServerStream,
+	info *grpc.StreamServerInfo,
+	handler grpc.StreamHandler,
+) error {
+	if err := s.authorize(ss.Context()); err != nil {
+		if s.re != nil && s.re.cfg.Debug {
+			log.Printf("[air-read-engine][DEBUG][grpc-stream] method=%s auth=DENIED code=%s err=%v",
+				info.FullMethod, status.Code(err), err)
+		}
+		return err
+	}
+	return handler(srv, ss)
+}
+
 func (s *readEngineGRPCServer) Health(_ context.Context, _ *pb.ReadEngineEmpty) (*pb.ReadEngineHealthResponse, error) {
 	s.re.mu.Lock()
 	state := s.re.state
@@ -311,6 +339,9 @@ func (s *readEngineGRPCServer) Health(_ context.Context, _ *pb.ReadEngineEmpty) 
 }
 
 func (s *readEngineGRPCServer) EnsureTenant(_ context.Context, req *pb.ReadEngineTenantRequest) (*pb.ReadEngineTenantRouteResponse, error) {
+	if err := tenant.ValidateID(req.GetTenantId()); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	if err := s.re.EnsureTenantDB(req.GetTenantId()); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -345,6 +376,9 @@ func (s *readEngineGRPCServer) GetTenantRoute(_ context.Context, req *pb.ReadEng
 }
 
 func (s *readEngineGRPCServer) DeleteTenant(_ context.Context, req *pb.ReadEngineTenantRequest) (*pb.ReadEngineStatusResponse, error) {
+	if err := tenant.ValidateID(req.GetTenantId()); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	if err := s.re.DeleteTenantDB(req.GetTenantId()); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -361,6 +395,9 @@ func (s *readEngineGRPCServer) ListTenants(_ context.Context, _ *pb.ReadEngineEm
 }
 
 func (s *readEngineGRPCServer) SyncTenant(ctx context.Context, req *pb.SyncTenantRequest) (*pb.ReadEngineStatusResponse, error) {
+	if err := tenant.ValidateID(req.GetTenantId()); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	if req.GetPrimaryConninfo() != "" {
 		if err := s.re.sqliteRe.SyncFromPrimary(ctx, req.GetTenantId(), req.GetPrimaryConninfo()); err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
@@ -375,6 +412,45 @@ func (s *readEngineGRPCServer) SyncTenant(ctx context.Context, req *pb.SyncTenan
 		TenantId: req.GetTenantId(),
 		Status:   "synced",
 	}, nil
+}
+
+func (s *readEngineGRPCServer) WatchTenantLSNs(_ *pb.ReadEngineEmpty, stream pb.ReadEngineService_WatchTenantLSNsServer) error {
+	if err := s.authorize(stream.Context()); err != nil {
+		return err
+	}
+	if s.re == nil || s.re.sqliteRe == nil {
+		return status.Error(codes.Unavailable, "read engine not initialized")
+	}
+	ch, unsub := s.re.sqliteRe.SubscribeLSNUpdates(256)
+	defer unsub()
+
+	for _, snap := range s.re.sqliteRe.SnapshotTenantLSNs() {
+		if err := stream.Send(&pb.TenantLSNUpdate{
+			TenantId:        snap.TenantID,
+			Lsn:             snap.Lsn,
+			TimestampUnixNs: snap.TimestampUnixNs,
+		}); err != nil {
+			return err
+		}
+	}
+
+	ctx := stream.Context()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-s.shutdownCh:
+			return nil
+		case upd := <-ch:
+			if err := stream.Send(&pb.TenantLSNUpdate{
+				TenantId:        upd.TenantID,
+				Lsn:             upd.Lsn,
+				TimestampUnixNs: upd.TimestampUnixNs,
+			}); err != nil {
+				return err
+			}
+		}
+	}
 }
 
 func gatewayListenerTLS(meshTLS *tls.Config) *tls.Config {
@@ -420,14 +496,24 @@ func main() {
 	}
 
 	var grpcSrv *grpc.Server
+	var reSvc *readEngineGRPCServer
 	if cfg.GRPCAddr != "" {
 		grpcLn, gErr := net.Listen("tcp", cfg.GRPCAddr)
 		if gErr != nil {
 			_ = re.Stop()
 			log.Fatalf("grpc listen %s: %v", cfg.GRPCAddr, gErr)
 		}
-		reSvc := &readEngineGRPCServer{re: re, internalToken: cfg.PageserverInternalToken}
-		grpcSrv = grpc.NewServer(append(meshtransport.ServerOptions(meshTLS), grpc.UnaryInterceptor(reSvc.authUnaryInterceptor))...)
+		reSvc = &readEngineGRPCServer{
+			re:                  re,
+			internalToken:       cfg.PageserverInternalToken,
+			allowInsecureNoAuth: cfg.AllowInsecureNoAuth,
+			shutdownCh:          make(chan struct{}),
+		}
+		opts := append(meshtransport.ServerOptions(meshTLS),
+			grpc.UnaryInterceptor(reSvc.authUnaryInterceptor),
+			grpc.StreamInterceptor(reSvc.authStreamInterceptor),
+		)
+		grpcSrv = grpc.NewServer(opts...)
 		pb.RegisterReadEngineServiceServer(grpcSrv, reSvc)
 		go func() {
 			log.Printf("[air-read-engine] gRPC listening on %s", cfg.GRPCAddr)
@@ -480,6 +566,9 @@ func main() {
 		mcancel()
 	}
 	if grpcSrv != nil {
+		if reSvc != nil && reSvc.shutdownCh != nil {
+			close(reSvc.shutdownCh)
+		}
 		grpcSrv.GracefulStop()
 	}
 	_ = re.Stop()

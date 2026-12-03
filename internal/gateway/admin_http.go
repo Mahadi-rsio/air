@@ -108,7 +108,7 @@ func writeJSON(w http.ResponseWriter, code int, body string) {
 
 func (s *AdminHTTPServer) isAuthorized(r *http.Request) bool {
 	if s.internalToken == "" {
-		return true
+		return insecureNoInternalTokenAllowed()
 	}
 	if ConstantTimeEquals(strings.TrimSpace(r.Header.Get("X-Air-Internal-Token")), s.internalToken) {
 		return true

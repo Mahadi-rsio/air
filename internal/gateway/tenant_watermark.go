@@ -276,18 +276,24 @@ func statementMutatesState(toks []sqlToken, clientStmts map[string]PreparedDef) 
 				if strings.EqualFold(k, cname) {
 					d := ClassifySQLForRouting(def.Query)
 					return d.Target == RouteTargetWriteEngine &&
-						d.Reason != RouteReasonCapabilityFallback &&
 						d.Reason != RouteReasonSystemCatalog
 				}
 			}
 		}
 		return true
 	}
-	d, _ := classifySingleStatement(toks)
+	var sb strings.Builder
+	for i, tk := range toks {
+		if i > 0 {
+			sb.WriteByte(' ')
+		}
+		sb.WriteString(tk.upper)
+	}
+	d := ClassifySQLForRouting(sb.String())
 	if d.Target == RouteTargetReadEngine {
 		return false
 	}
-	if d.Reason == RouteReasonCapabilityFallback || d.Reason == RouteReasonSystemCatalog {
+	if d.Reason == RouteReasonSystemCatalog {
 		return false
 	}
 	return true
@@ -423,6 +429,30 @@ func isSnapshotBehindError(errBody []byte) bool {
 			if strings.HasPrefix(msg, snapshotBehindErrorPrefix) {
 				return true
 			}
+		}
+		if i < len(errBody) {
+			i++ // skip NUL terminator
+		}
+	}
+	return false
+}
+
+// isQueryCanceledError checks whether a PostgreSQL ErrorResponse body carries
+// SQLSTATE 57014 (query_canceled).
+func isQueryCanceledError(errBody []byte) bool {
+	i := 0
+	for i < len(errBody) {
+		fieldType := errBody[i]
+		i++
+		if fieldType == 0 {
+			break
+		}
+		start := i
+		for i < len(errBody) && errBody[i] != 0 {
+			i++
+		}
+		if fieldType == 'C' && string(errBody[start:i]) == "57014" {
+			return true
 		}
 		if i < len(errBody) {
 			i++ // skip NUL terminator

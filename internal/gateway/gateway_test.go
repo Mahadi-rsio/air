@@ -148,8 +148,8 @@ func TestExtendedQueryRewriting(t *testing.T) {
 }
 
 func TestSQLRegexes(t *testing.T) {
-	if sm := reSetStmt.FindStringSubmatch("SET search_path = public, app;"); sm == nil || sm[1] != "search_path" {
-		t.Fatalf("reSetStmt failed: %v", sm)
+	if k, v, isLoc, ok := parseSetScopedAST("SET search_path = public, app;"); !ok || k != "search_path" || v != "public, app" || isLoc {
+		t.Fatalf("parseSetScopedAST failed: k=%q v=%q isLoc=%v ok=%v", k, v, isLoc, ok)
 	}
 	if sm := rePrepareStmt.FindStringSubmatch("PREPARE p1 (int) AS SELECT $1 + 1;"); sm == nil || sm[1] != "p1" {
 		t.Fatalf("rePrepareStmt failed: %v", sm)
@@ -163,11 +163,11 @@ func TestSQLRegexes(t *testing.T) {
 		IsSessionPinningSQL("SELECT 1;") {
 		t.Fatal("IsSessionPinningSQL mismatch")
 	}
-	if sm := reResetStmt.FindStringSubmatch("RESET work_mem;"); sm == nil || sm[1] != "work_mem" {
-		t.Fatalf("reResetStmt failed: %v", sm)
+	if k, ok := parseResetScopedAST("RESET work_mem;"); !ok || k != "work_mem" {
+		t.Fatalf("parseResetScopedAST failed: k=%q ok=%v", k, ok)
 	}
-	if sm := reResetStmt.FindStringSubmatch("RESET ALL;"); sm == nil || sm[1] != "ALL" {
-		t.Fatalf("reResetStmt ALL failed: %v", sm)
+	if k, ok := parseResetScopedAST("RESET ALL;"); !ok || k != "ALL" {
+		t.Fatalf("parseResetScopedAST ALL failed: k=%q ok=%v", k, ok)
 	}
 }
 
@@ -433,10 +433,10 @@ func TestAdminGRPCAndHTTP(t *testing.T) {
 	defer conn.Close()
 	stub := pb.NewGatewayAdminClient(conn)
 
-	// Unauthorized call fails with PermissionDenied
+	// Unauthorized call fails with Unauthenticated
 	_, err = stub.DrainTenant(context.Background(), &pb.DrainTenantRequest{TenantId: "t_admin", TimeoutMs: 500})
-	if status.Code(err) != codes.PermissionDenied {
-		t.Fatalf("expected PermissionDenied, got %v", err)
+	if status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("expected Unauthenticated, got %v", err)
 	}
 
 	// Authorized DrainTenant succeeds
@@ -598,14 +598,6 @@ func TestProtocolRegressions(t *testing.T) {
 				backendErr <- fmt.Errorf("expected S, got %c err=%v", mt, err)
 				return
 			}
-			_, _ = bs.Write(BuildReadyForQuery('I'))
-
-			// 2b) Pooler liveness ping Q("") on re-acquire
-			if mt, _, err := ReadPGPacket(bs); err != nil || mt != 'Q' {
-				backendErr <- fmt.Errorf("expected Q ping, got %c err=%v", mt, err)
-				return
-			}
-			_, _ = bs.Write(BuildPGMessage('I', nil))
 			_, _ = bs.Write(BuildReadyForQuery('I'))
 
 			// 3) SimpleQuery COPY FROM STDIN

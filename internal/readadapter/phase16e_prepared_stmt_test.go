@@ -73,9 +73,9 @@ func TestPhase16E_TypedBindingAndStmtCacheLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	conn.mu.Lock()
+	conn.lockUninterruptible()
 	cacheLen := conn.stmtLRU.Len()
-	conn.mu.Unlock()
+	conn.unlock()
 	if cacheLen > maxCachedSQLiteStmts {
 		t.Fatalf("stmtCache exceeded bound %d: len=%d", maxCachedSQLiteStmts, cacheLen)
 	}

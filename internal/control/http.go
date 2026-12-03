@@ -404,7 +404,11 @@ func (cp *ControlPlane) registerInternalRoutes(r *gin.Engine) {
 func (cp *ControlPlane) internalAuthMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if cp.internalToken == "" {
-			c.Next()
+			if InsecureNoInternalTokenAllowed() {
+				c.Next()
+				return
+			}
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": ErrUnauthorized.Error()})
 			return
 		}
 		tok := strings.TrimSpace(c.GetHeader("X-Air-Internal-Token"))

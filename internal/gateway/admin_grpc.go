@@ -9,6 +9,7 @@ import (
 
 	"github.com/Mahadi-rsio/air/internal/meshtransport"
 	"github.com/Mahadi-rsio/air/internal/pb"
+	"github.com/Mahadi-rsio/air/internal/tenant"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -27,11 +28,14 @@ type gatewayAdminService struct {
 
 func (s *gatewayAdminService) authorize(ctx context.Context) error {
 	if s.internalToken == "" {
-		return nil
+		if insecureNoInternalTokenAllowed() {
+			return nil
+		}
+		return status.Error(codes.Unauthenticated, "internal token not configured")
 	}
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
-		return status.Error(codes.PermissionDenied, "unauthorized")
+		return status.Error(codes.Unauthenticated, "unauthorized")
 	}
 	for _, key := range []string{"x-air-internal-token", "x-internal-token"} {
 		for _, v := range md.Get(key) {
@@ -40,40 +44,48 @@ func (s *gatewayAdminService) authorize(ctx context.Context) error {
 			}
 		}
 	}
-	return status.Error(codes.PermissionDenied, "unauthorized")
+	return status.Error(codes.Unauthenticated, "unauthorized")
 }
 
 func (s *gatewayAdminService) DrainTenant(ctx context.Context, req *pb.DrainTenantRequest) (*pb.StatusResponse, error) {
 	if err := s.authorize(ctx); err != nil {
 		return nil, err
 	}
-	if req.TenantId == "" {
-		return nil, status.Error(codes.InvalidArgument, "tenant_id is required")
+	tid := strings.TrimSpace(req.GetTenantId())
+	if err := tenant.ValidateID(tid); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	timeoutMs := int(req.TimeoutMs)
 	if timeoutMs <= 0 {
 		timeoutMs = 3000
 	}
-	if err := s.pools.RequestDrain(req.TenantId, time.Duration(timeoutMs)*time.Millisecond); err != nil {
+	if err := s.pools.RequestDrain(tid, time.Duration(timeoutMs)*time.Millisecond); err != nil {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
-	return &pb.StatusResponse{Status: "drained", TenantId: req.TenantId}, nil
+	return &pb.StatusResponse{Status: "drained", TenantId: tid}, nil
 }
 
 func (s *gatewayAdminService) SetTenantLimits(ctx context.Context, req *pb.SetTenantLimitsRequest) (*pb.StatusResponse, error) {
 	if err := s.authorize(ctx); err != nil {
 		return nil, err
 	}
-	if req.TenantId == "" {
-		return nil, status.Error(codes.InvalidArgument, "tenant_id is required")
+	tid := strings.TrimSpace(req.GetTenantId())
+	if err := tenant.ValidateID(tid); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if req.MaxClientConns < 0 || req.MaxBackends < 0 {
+		return nil, status.Error(codes.InvalidArgument, "limits must be non-negative")
+	}
+	if req.MaxClientConns == 0 && req.MaxBackends == 0 {
+		return nil, status.Error(codes.InvalidArgument, "at least one positive limit is required")
 	}
 	if req.MaxClientConns > 0 {
-		s.metrics.SetTenantClientLimit(req.TenantId, int(req.MaxClientConns))
+		s.metrics.SetTenantClientLimit(tid, int(req.MaxClientConns))
 	}
 	if req.MaxBackends > 0 {
-		s.pools.SetTenantMaxBackends(req.TenantId, int(req.MaxBackends))
+		s.pools.SetTenantMaxBackends(tid, int(req.MaxBackends))
 	}
-	return &pb.StatusResponse{Status: "updated", TenantId: req.TenantId}, nil
+	return &pb.StatusResponse{Status: "updated", TenantId: tid}, nil
 }
 
 func (s *gatewayAdminService) RegisterNamespace(ctx context.Context, req *pb.RegisterNamespaceRequest) (*pb.NamespaceStatusResponse, error) {
@@ -81,8 +93,8 @@ func (s *gatewayAdminService) RegisterNamespace(ctx context.Context, req *pb.Reg
 		return nil, err
 	}
 	tid := strings.TrimSpace(req.GetTenantId())
-	if tid == "" {
-		return nil, status.Error(codes.InvalidArgument, "tenant_id is required")
+	if err := tenant.ValidateID(tid); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
 	route := TenantRoute{
@@ -162,8 +174,8 @@ func (s *gatewayAdminService) DeleteNamespace(ctx context.Context, req *pb.Tenan
 		return nil, err
 	}
 	tid := strings.TrimSpace(req.GetTenantId())
-	if tid == "" {
-		return nil, status.Error(codes.InvalidArgument, "tenant_id is required")
+	if err := tenant.ValidateID(tid); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if s.discovery != nil {
 		s.discovery.EvictCache(tid)
@@ -179,8 +191,8 @@ func (s *gatewayAdminService) GetNamespace(ctx context.Context, req *pb.TenantRe
 		return nil, err
 	}
 	tid := strings.TrimSpace(req.GetTenantId())
-	if tid == "" {
-		return nil, status.Error(codes.InvalidArgument, "tenant_id is required")
+	if err := tenant.ValidateID(tid); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	resp := &pb.NamespaceInfoResponse{TenantId: tid}
 	if s.discovery != nil {

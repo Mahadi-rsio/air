@@ -41,7 +41,8 @@ func TestPageserverGRPCBackend_RoundTripAndAuth(t *testing.T) {
 	defer grpcSrv.Stop()
 
 	ps.SetTenantGeneration("tenant_1", "gen_1")
-	ps.EnsureTenant("tenant_1", 1)
+	tl := ps.EnsureTenant("tenant_1", 1)
+	tl.ApplyWALRecord(&pageserver.DecodedWALRecord{LSN: 0x2000, EndLSN: 0x2000})
 
 	page := bytes.Repeat([]byte{0xAB}, pageserver.PageSize)
 	if err := ps.PutPageBatch(context.Background(), "tenant_1", 1663, 16384, 1001, 0, 0, 1, 0x2000, page); err != nil {

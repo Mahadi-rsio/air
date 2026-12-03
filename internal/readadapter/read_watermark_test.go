@@ -113,20 +113,26 @@ func TestSQLiteReadServer_EnforcesSnapshotWatermarkSimpleAndExtended(t *testing.
 		t.Fatalf("expected 'v2' on extended query after catch-up, got val=%q err=%v", val, err)
 	}
 
-	// Generation mismatch must be rejected even though LSN >= required.
-	if _, err := conn.Exec(ctx, "SET air.read_watermark = 'gen-2@0/02000000'", pgx.QueryExecModeSimpleProtocol); err != nil {
+	// Generation mismatch must be rejected even though LSN >= required (on a fresh session).
+	conn2, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgx.Connect conn2: %v", err)
+	}
+	defer conn2.Close(ctx)
+	if _, err := conn2.Exec(ctx, "SET air.read_watermark = 'gen-2@0/02000000'", pgx.QueryExecModeSimpleProtocol); err != nil {
 		t.Fatalf("SET air.read_watermark gen-2: %v", err)
 	}
-	err = conn.QueryRow(ctx, "SELECT val FROM kv WHERE id = 1", pgx.QueryExecModeSimpleProtocol).Scan(&val)
+	err = conn2.QueryRow(ctx, "SELECT val FROM kv WHERE id = 1", pgx.QueryExecModeSimpleProtocol).Scan(&val)
 	if err == nil || !strings.Contains(err.Error(), SnapshotBehindPrefix) {
 		t.Fatalf("expected %s on generation mismatch, got val=%q err=%v", SnapshotBehindPrefix, val, err)
 	}
 
-	// DISCARD ALL clears the watermark requirement.
-	if _, err := conn.Exec(ctx, "DISCARD ALL", pgx.QueryExecModeSimpleProtocol); err != nil {
+	// DISCARD ALL must NOT clear the watermark requirement.
+	if _, err := conn2.Exec(ctx, "DISCARD ALL", pgx.QueryExecModeSimpleProtocol); err != nil {
 		t.Fatalf("DISCARD ALL: %v", err)
 	}
-	if err := conn.QueryRow(ctx, "SELECT val FROM kv WHERE id = 1", pgx.QueryExecModeSimpleProtocol).Scan(&val); err != nil || val != "v2" {
-		t.Fatalf("expected 'v2' after DISCARD ALL, got val=%q err=%v", val, err)
+	err = conn2.QueryRow(ctx, "SELECT val FROM kv WHERE id = 1", pgx.QueryExecModeSimpleProtocol).Scan(&val)
+	if err == nil || !strings.Contains(err.Error(), SnapshotBehindPrefix) {
+		t.Fatalf("expected %s to remain enforced after DISCARD ALL, got val=%q err=%v", SnapshotBehindPrefix, val, err)
 	}
 }

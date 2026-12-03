@@ -1059,6 +1059,9 @@ func (cp *ControlPlane) GetTenantRouteAndCredentials(ctx context.Context, tenant
 	if err := tenant.ValidateID(tenantID); err != nil {
 		return "", 0, "", "", err
 	}
+	if cp.db == nil || cp.kms == nil {
+		return "", 0, "", "", errors.New("control plane storage not initialized")
+	}
 	var owner, encB64, wrappedDEK string
 	err = cp.db.QueryRow(ctx,
 		`SELECT state, direct_port, account_id, app_password_enc, wrapped_dek FROM clusters WHERE tenant_id = $1`,

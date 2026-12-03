@@ -284,6 +284,9 @@ func TestNativePageserverVTab_ZeroSync_MVCC_And_CatalogDiscovery(t *testing.T) {
 		t.Fatalf("srv.Start: %v", err)
 	}
 	defer func() { _ = srv.Stop() }()
+	if err := srv.EnsureTenantDB(tenantID); err != nil {
+		t.Fatalf("EnsureTenantDB: %v", err)
+	}
 
 	// 8. Connect via pgx and run SELECT queries with ZERO /sync!
 	connStr := fmt.Sprintf("postgres://postgres@127.0.0.1:%d/%s?sslmode=disable", srv.Port(), tenantID)

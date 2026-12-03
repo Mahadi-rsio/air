@@ -77,7 +77,7 @@ func TestP4_BlueGreenAtomicSwapRollbackAndEpochCAS(t *testing.T) {
 		swapWg.Add(1)
 		go func() {
 			defer swapWg.Done()
-			_, err := disc.SwapDatabaseTenant("prod_db", "tenant_green", 1, 200*time.Millisecond)
+			_, err := disc.SwapDatabaseTenant("prod_db", "tenant_green", 1, 2*time.Second)
 			if err == nil {
 				wins.Add(1)
 			} else if errors.Is(err, ErrSwapEpochConflict) {
@@ -120,7 +120,12 @@ func TestP4_BlueGreenAtomicSwapRollbackAndEpochCAS(t *testing.T) {
 	wg.Wait()
 
 	// 4. Rollback after retention window expires must fail cleanly.
-	time.Sleep(220 * time.Millisecond)
+	disc.cacheMu.Lock()
+	if a, ok := disc.aliases["prod_db"]; ok {
+		a.RetentionUntil = time.Now().Add(-10 * time.Millisecond)
+		disc.aliases["prod_db"] = a
+	}
+	disc.cacheMu.Unlock()
 	if _, err := disc.RollbackDatabaseTenant("prod_db", 3); !errors.Is(err, ErrRollbackUnavailable) {
 		t.Fatalf("expected ErrRollbackUnavailable after retention expiry, got %v", err)
 	}

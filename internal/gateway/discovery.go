@@ -602,6 +602,7 @@ func (d *TenantDiscovery) syncDatabasesGRPC(parent context.Context) bool {
 			State:        db.State,
 			Port:         int(db.DirectPort),
 			Host:         d.cfg.BackendHost,
+			Generation:   db.SystemIdentifier,
 			FencingEpoch: db.FencingEpoch,
 		}
 		discovered = append(discovered, r)
@@ -773,9 +774,15 @@ func (d *TenantDiscovery) reconcileSnapshot(discovered []TenantRoute) {
 			d.cache[r.TenantID] = r
 			changed = append(changed, r)
 			log.Printf("[air-gateway] discovered tenant db=%s state=%s port=%d", r.TenantID, r.State, r.Port)
-		} else if cur.State != r.State || cur.Port != r.Port {
+		} else if cur.State != r.State || cur.Port != r.Port || cur.Generation != r.Generation || cur.FencingEpoch != r.FencingEpoch {
 			cur.State = r.State
 			cur.Port = r.Port
+			if r.Generation != "" {
+				cur.Generation = r.Generation
+			}
+			if r.FencingEpoch != 0 {
+				cur.FencingEpoch = r.FencingEpoch
+			}
 			if r.Host != "" {
 				cur.Host = r.Host
 			}

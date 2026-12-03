@@ -72,8 +72,8 @@ import (
 )
 
 func (c *SQLiteConn) registerPGFuncs() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.lockUninterruptible()
+	defer c.unlock()
 	if c.db == nil {
 		return fmt.Errorf("sqlite db is closed")
 	}

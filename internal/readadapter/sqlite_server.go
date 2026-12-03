@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -39,6 +41,8 @@ type SQLiteServerConfig struct {
 	PageserverSocket        string
 	PageserverGRPCAddr      string
 	PageserverInternalToken string
+	InternalToken           string
+	EnforceAuth             bool
 	NativeBackend           StorageBackend
 	NativeSnapProv                SnapshotProvider
 	CacheDir                      string
@@ -54,6 +58,8 @@ type SQLiteServerConfig struct {
 	MaxConcurrentQueriesPerTenant int
 	ReadersPerTenant              int
 	QueryTimeout                  time.Duration
+	IdleReadTimeout               time.Duration
+	WriteTimeout                  time.Duration
 	MaxResultRows                 int64
 	GlobalMemoryLimitBytes        int64
 	TenantMemoryLimitBytes        int64
@@ -87,7 +93,23 @@ type SQLiteTenantStore struct {
 	sem          chan struct{}
 	queriesTotal atomic.Uint64
 	extCols      atomic.Value // map[string]ColumnType
+	closing      bool
+	activeWG     sync.WaitGroup
 	mu           sync.Mutex
+}
+
+func (ts *SQLiteTenantStore) acquireQuery() bool {
+	if ts == nil {
+		return false
+	}
+	ts.mu.Lock()
+	if ts.closing {
+		ts.mu.Unlock()
+		return false
+	}
+	ts.activeWG.Add(1)
+	ts.mu.Unlock()
+	return true
 }
 
 // ReadServerMetrics provides structured production diagnostics for SQLiteReadServer.
@@ -156,7 +178,7 @@ type SQLiteReadServer struct {
 	tenants map[string]*SQLiteTenantStore
 
 	sessionsMu sync.Mutex
-	sessions   map[uint32]sqliteCancelSession
+	sessions   map[uint32]*sqliteCancelSession
 
 	tcpLn  net.Listener
 	unixLn net.Listener
@@ -185,6 +207,86 @@ type SQLiteReadServer struct {
 	latBuf [1024]float64
 	latIdx int
 	latCnt int
+
+	lsnSubsMu sync.Mutex
+	lsnSubs   map[uint64]chan TenantLSNUpdate
+	lsnSubSeq atomic.Uint64
+}
+
+// TenantLSNUpdate represents a tenant SyncedLSN advancement event.
+type TenantLSNUpdate struct {
+	TenantID        string
+	Lsn             uint64
+	TimestampUnixNs int64
+}
+
+// SubscribeLSNUpdates registers a buffered channel that receives TenantLSNUpdate
+// whenever a tenant's SyncedLSN advances. Call the returned unsub func to unsubscribe.
+func (s *SQLiteReadServer) SubscribeLSNUpdates(buf int) (<-chan TenantLSNUpdate, func()) {
+	if buf <= 0 {
+		buf = 256
+	}
+	ch := make(chan TenantLSNUpdate, buf)
+	id := s.lsnSubSeq.Add(1)
+	s.lsnSubsMu.Lock()
+	if s.lsnSubs == nil {
+		s.lsnSubs = make(map[uint64]chan TenantLSNUpdate)
+	}
+	s.lsnSubs[id] = ch
+	s.lsnSubsMu.Unlock()
+
+	var once sync.Once
+	unsub := func() {
+		once.Do(func() {
+			s.lsnSubsMu.Lock()
+			delete(s.lsnSubs, id)
+			s.lsnSubsMu.Unlock()
+		})
+	}
+	return ch, unsub
+}
+
+// SnapshotTenantLSNs returns the current SyncedLSN for all registered tenants with SyncedLSN > 0.
+func (s *SQLiteReadServer) SnapshotTenantLSNs() []TenantLSNUpdate {
+	s.mu.RLock()
+	out := make([]TenantLSNUpdate, 0, len(s.tenants))
+	now := time.Now().UnixNano()
+	for tid, ts := range s.tenants {
+		if ts != nil {
+			if lsn := ts.SyncedLSN.Load(); lsn > 0 {
+				out = append(out, TenantLSNUpdate{
+					TenantID:        tid,
+					Lsn:             lsn,
+					TimestampUnixNs: now,
+				})
+			}
+		}
+	}
+	s.mu.RUnlock()
+	return out
+}
+
+func (s *SQLiteReadServer) setSyncedLSN(ts *SQLiteTenantStore, lsn uint64) {
+	if ts == nil || lsn == 0 {
+		return
+	}
+	prev := ts.SyncedLSN.Swap(lsn)
+	if prev == lsn {
+		return
+	}
+	upd := TenantLSNUpdate{
+		TenantID:        ts.TenantID,
+		Lsn:             lsn,
+		TimestampUnixNs: time.Now().UnixNano(),
+	}
+	s.lsnSubsMu.Lock()
+	for _, ch := range s.lsnSubs {
+		select {
+		case ch <- upd:
+		default:
+		}
+	}
+	s.lsnSubsMu.Unlock()
 }
 
 // NewSQLiteReadServer creates a new shared SQLiteReadServer.
@@ -210,6 +312,12 @@ func NewSQLiteReadServer(cfg SQLiteServerConfig) (*SQLiteReadServer, error) {
 	if cfg.QueryTimeout <= 0 {
 		cfg.QueryTimeout = 30 * time.Second
 	}
+	if cfg.IdleReadTimeout <= 0 {
+		cfg.IdleReadTimeout = 5 * time.Minute
+	}
+	if cfg.WriteTimeout <= 0 {
+		cfg.WriteTimeout = 30 * time.Second
+	}
 	root := filepath.Join(cfg.DataDir, "shared")
 	dbDir := filepath.Join(root, "sqlite")
 	sockDir := filepath.Join(root, "sock")
@@ -232,7 +340,7 @@ func NewSQLiteReadServer(cfg SQLiteServerConfig) (*SQLiteReadServer, error) {
 		sockDir: sockDir,
 		state:   "STOPPED",
 		tenants:            make(map[string]*SQLiteTenantStore),
-		sessions:           make(map[uint32]sqliteCancelSession),
+		sessions:           make(map[uint32]*sqliteCancelSession),
 		stopCh:             make(chan struct{}),
 		readerPoolWaitHist: prom.NewHistogram(nil),
 	}
@@ -592,9 +700,6 @@ func (s *SQLiteReadServer) Start() error {
 		return fmt.Errorf("sqlite read server listen tcp %s: %w", tcpAddr, err)
 	}
 	s.cfg.PGPort = tcpLn.Addr().(*net.TCPAddr).Port
-	if s.cfg.WireTLS != nil {
-		tcpLn = tls.NewListener(tcpLn, s.cfg.WireTLS)
-	}
 	s.tcpLn = tcpLn
 
 	sockPath := filepath.Join(s.sockDir, fmt.Sprintf(".s.PGSQL.%d", s.cfg.PGPort))
@@ -681,10 +786,8 @@ func (s *SQLiteReadServer) EnsureTenantDB(tenantID string) error {
 	if tenantID == "" {
 		return ErrInvalidTenant
 	}
-	if tenantID != "postgres" {
-		if err := tenant.ValidateID(tenantID); err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidTenant, err)
-		}
+	if err := tenant.ValidateID(tenantID); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidTenant, err)
 	}
 	s.mu.Lock()
 	ts, err := s.ensureTenantLocked(tenantID)
@@ -705,14 +808,19 @@ func (s *SQLiteReadServer) DeleteTenantDB(tenantID string) error {
 		return ErrInvalidTenant
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	ts, ok := s.tenants[tenantID]
 	if ok {
 		delete(s.tenants, tenantID)
 	}
+	s.mu.Unlock()
 	if !ok || ts == nil {
 		return s.removeTenantSQLiteFiles(tenantID)
 	}
+	ts.mu.Lock()
+	ts.closing = true
+	ts.mu.Unlock()
+	ts.activeWG.Wait()
+
 	for _, vid := range ts.vtabIDs {
 		UnregisterNativeTable(vid)
 	}
@@ -729,6 +837,9 @@ func (s *SQLiteReadServer) DeleteTenantDB(tenantID string) error {
 	}
 	if ts.Writer != nil {
 		_ = ts.Writer.Close()
+	}
+	if s.memMgr != nil {
+		s.memMgr.ReleaseTenant(tenantID)
 	}
 
 	debugf("tenant", "DeleteTenantDB tenant=%s native_mode=%v readers=%d", tenantID, ts.NativeMode, len(ts.readers))
@@ -823,7 +934,6 @@ INSERT OR IGNORE INTO _air_meta (key, val) VALUES ('lsn', '0/1000000');
 		Writer:   writer,
 		Reader:   reader,
 	}
-	ts.SyncedLSN.Store(s.globalLSN.Load())
 	s.tenants[tenantID] = ts
 	return ts, nil
 }
@@ -849,6 +959,24 @@ func (s *SQLiteReadServer) getOrCreateTenant(tenantID string) (*SQLiteTenantStor
 	return ts, err
 }
 
+func (s *SQLiteReadServer) getExistingTenant(tenantID string) (*SQLiteTenantStore, error) {
+	if tenantID == "" {
+		tenantID = "postgres"
+	}
+	if tenantID != "postgres" {
+		if err := tenant.ValidateID(tenantID); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidTenant, err)
+		}
+	}
+	s.mu.RLock()
+	ts, ok := s.tenants[tenantID]
+	s.mu.RUnlock()
+	if !ok || ts == nil {
+		return nil, fmt.Errorf("%w: tenant %q not provisioned", ErrInvalidTenant, tenantID)
+	}
+	return ts, nil
+}
+
 // ExecInternal runs administrative DDL/DML on the tenant's privileged writer connection
 // (used for seeding tests or syncing committed pages/tables from the Write Engine).
 func (s *SQLiteReadServer) ExecInternal(tenantID, sql string, lsn uint64) error {
@@ -862,7 +990,7 @@ func (s *SQLiteReadServer) ExecInternal(tenantID, sql string, lsn uint64) error 
 		return err
 	}
 	if lsn > 0 {
-		ts.SyncedLSN.Store(lsn)
+		s.setSyncedLSN(ts, lsn)
 		lsnStr := FormatPGLSN(lsn)
 		_ = ts.Writer.Exec(fmt.Sprintf("INSERT OR REPLACE INTO _air_meta (key, val) VALUES ('lsn', '%s');", lsnStr))
 	}
@@ -996,7 +1124,7 @@ func (s *SQLiteReadServer) MaterializeRelation(
 		return 0, err
 	}
 	if snap.LSN > 0 {
-		ts.SyncedLSN.Store(snap.LSN)
+		s.setSyncedLSN(ts, snap.LSN)
 	}
 	return rowCount, nil
 }
@@ -1119,7 +1247,7 @@ func (s *SQLiteReadServer) SyncFromPrimary(ctx context.Context, tenantID, baseCo
 		return err
 	}
 	if lsnVal > 0 {
-		ts.SyncedLSN.Store(lsnVal)
+		s.setSyncedLSN(ts, lsnVal)
 	}
 	return nil
 }
@@ -1194,24 +1322,60 @@ type sqlitePreparedStmt struct {
 }
 
 type sqlitePortal struct {
-	Name      string
-	Stmt      *sqlitePreparedStmt
-	Args      []string
-	Result    *SQLiteResult
-	Evaluated bool
+	Name          string
+	Stmt          *sqlitePreparedStmt
+	Args          []string
+	ResultFormats []uint16
+	Result        *SQLiteResult
+	RowCursor     int
+	Evaluated     bool
+}
+
+type savedSessionVar struct {
+	val     string
+	existed bool
 }
 
 type sqliteClientSession struct {
-	srv         *SQLiteReadServer
-	ctx         context.Context
-	conn        net.Conn
-	tenantID    string
-	user         string
-	txStatus     byte
-	sessionVars  map[string]string
-	reqWatermark ReadWatermarkRequirement
-	stmts        map[string]*sqlitePreparedStmt
-	portals      map[string]*sqlitePortal
+	srv              *SQLiteReadServer
+	ctx              context.Context
+	conn             net.Conn
+	pid              uint32
+	tenantID         string
+	user             string
+	txStatus         byte
+	inExtendedError  bool
+	sessionVars      map[string]string
+	reqWatermark     ReadWatermarkRequirement
+	txSavedVars      map[string]string
+	txSavedWatermark ReadWatermarkRequirement
+	hasTxSave        bool
+	localSavedVars   map[string]savedSessionVar
+	localSavedWM     *ReadWatermarkRequirement
+	stmts            map[string]*sqlitePreparedStmt
+	portals          map[string]*sqlitePortal
+}
+
+func (sess *sqliteClientSession) writeBytes(b []byte) error {
+	var timeout time.Duration
+	if sess.srv != nil {
+		timeout = sess.srv.cfg.WriteTimeout
+	}
+	return writeWithDeadline(sess.conn, b, timeout)
+}
+
+func writeWithDeadline(c net.Conn, b []byte, timeout time.Duration) error {
+	if len(b) == 0 {
+		return nil
+	}
+	if timeout > 0 {
+		_ = c.SetWriteDeadline(time.Now().Add(timeout))
+	}
+	_, err := c.Write(b)
+	if timeout > 0 {
+		_ = c.SetWriteDeadline(time.Time{})
+	}
+	return err
 }
 
 func (sess *sqliteClientSession) sessionCtx() context.Context {
@@ -1229,9 +1393,34 @@ func (sess *sqliteClientSession) queryCtx() context.Context {
 	return ctx
 }
 
+func (sess *sqliteClientSession) beginQueryCtx() (context.Context, context.CancelFunc) {
+	base := sess.queryCtx()
+	qCtx, qCancel := context.WithCancel(base)
+	var cancelSess *sqliteCancelSession
+	if sess.srv != nil && sess.pid != 0 {
+		sess.srv.sessionsMu.Lock()
+		cancelSess = sess.srv.sessions[sess.pid]
+		sess.srv.sessionsMu.Unlock()
+	}
+	if cancelSess != nil {
+		cancelSess.mu.Lock()
+		cancelSess.activeQueryCancel = qCancel
+		cancelSess.mu.Unlock()
+	}
+	return qCtx, func() {
+		if cancelSess != nil {
+			cancelSess.mu.Lock()
+			cancelSess.activeQueryCancel = nil
+			cancelSess.mu.Unlock()
+		}
+		qCancel()
+	}
+}
+
 type sqliteCancelSession struct {
-	secret uint32
-	cancel context.CancelFunc
+	mu                sync.Mutex
+	secret            uint32
+	activeQueryCancel context.CancelFunc
 }
 
 func (s *SQLiteReadServer) serveConn(c net.Conn) {
@@ -1248,11 +1437,14 @@ func (s *SQLiteReadServer) serveConn(c net.Conn) {
 	if err := c.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		return
 	}
-	params, ok := s.performHandshake(c)
+	c, params, ok := s.performHandshake(c)
 	if !ok {
 		return
 	}
 	_ = c.SetDeadline(time.Time{})
+	if tlsConn, isTLS := c.(*tls.Conn); isTLS {
+		defer tlsConn.Close()
+	}
 	dbName := params["database"]
 	if dbName == "" {
 		dbName = params["user"]
@@ -1261,8 +1453,8 @@ func (s *SQLiteReadServer) serveConn(c net.Conn) {
 		dbName = "postgres"
 	}
 
-	if _, err := s.getOrCreateTenant(dbName); err != nil {
-		_ = writePGError(c, "FATAL", "3D000", fmt.Sprintf("database %q does not exist: %v", dbName, err))
+	if _, err := s.getExistingTenant(dbName); err != nil {
+		_ = writePGErrorWithTimeout(c, "FATAL", "3D000", fmt.Sprintf("database %q does not exist: %v", dbName, err), s.cfg.WriteTimeout)
 		return
 	}
 
@@ -1274,8 +1466,9 @@ func (s *SQLiteReadServer) serveConn(c net.Conn) {
 	pid := 20000 + s.connSeq.Add(1)
 	connStart := time.Now()
 	debugf("wire", "connect pid=%d remote=%s tenant=%s user=%s", pid, c.RemoteAddr(), dbName, params["user"])
+	cancelSess := &sqliteCancelSession{secret: secret}
 	s.sessionsMu.Lock()
-	s.sessions[pid] = sqliteCancelSession{secret: secret, cancel: connCancel}
+	s.sessions[pid] = cancelSess
 	s.sessionsMu.Unlock()
 	defer func() {
 		s.sessionsMu.Lock()
@@ -1293,7 +1486,7 @@ func (s *SQLiteReadServer) serveConn(c net.Conn) {
 	writePGParamStatus(&out, "in_hot_standby", "on")
 	writePGBackendKeyData(&out, pid, secret)
 	writePGReadyForQuery(&out, 'I')
-	if _, err := c.Write(out.Bytes()); err != nil {
+	if err := writeWithDeadline(c, out.Bytes(), s.cfg.WriteTimeout); err != nil {
 		return
 	}
 
@@ -1301,6 +1494,7 @@ func (s *SQLiteReadServer) serveConn(c net.Conn) {
 		srv:      s,
 		ctx:      connCtx,
 		conn:     c,
+		pid:      pid,
 		tenantID: dbName,
 		user:     params["user"],
 		txStatus: 'I',
@@ -1319,7 +1513,13 @@ func (s *SQLiteReadServer) serveConn(c net.Conn) {
 	}
 
 	for {
+		if s.cfg.IdleReadTimeout > 0 {
+			_ = c.SetReadDeadline(time.Now().Add(s.cfg.IdleReadTimeout))
+		}
 		mtype, body, err := readPGMsg(c)
+		if s.cfg.IdleReadTimeout > 0 {
+			_ = c.SetReadDeadline(time.Time{})
+		}
 		if err != nil {
 			return
 		}
@@ -1332,66 +1532,126 @@ func (s *SQLiteReadServer) serveConn(c net.Conn) {
 				return
 			}
 		case 'P': // Parse
+			if sess.inExtendedError {
+				continue
+			}
 			if !sess.handleParse(body) {
 				return
 			}
 		case 'B': // Bind
+			if sess.inExtendedError {
+				continue
+			}
 			if !sess.handleBind(body) {
 				return
 			}
 		case 'D': // Describe
+			if sess.inExtendedError {
+				continue
+			}
 			if !sess.handleDescribe(body) {
 				return
 			}
 		case 'E': // Execute
+			if sess.inExtendedError {
+				continue
+			}
 			if !sess.handleExecute(body) {
 				return
 			}
 		case 'C': // Close
+			if sess.inExtendedError {
+				continue
+			}
 			if !sess.handleClose(body) {
 				return
 			}
+		case 'd', 'c', 'f': // CopyData, CopyDone, CopyFail - drain after rejected COPY FROM
+			continue
 		case 'H': // Flush
 			// All responses are written immediately to conn.
 		case 'S': // Sync
-			if sess.txStatus == 'E' {
-				sess.txStatus = 'I'
-			}
+			sess.inExtendedError = false
 			var z bytes.Buffer
 			writePGReadyForQuery(&z, sess.txStatus)
-			if _, err := c.Write(z.Bytes()); err != nil {
+			if err := writeWithDeadline(c, z.Bytes(), s.cfg.WriteTimeout); err != nil {
 				return
 			}
 		default:
 			var errBuf bytes.Buffer
 			writePGErrorBuf(&errBuf, "ERROR", "08P01", fmt.Sprintf("unsupported message type %q", mtype))
 			writePGReadyForQuery(&errBuf, sess.txStatus)
-			if _, err := c.Write(errBuf.Bytes()); err != nil {
+			if err := writeWithDeadline(c, errBuf.Bytes(), s.cfg.WriteTimeout); err != nil {
 				return
 			}
 		}
 	}
 }
 
-func (s *SQLiteReadServer) performHandshake(c net.Conn) (map[string]string, bool) {
+type prefixNetConn struct {
+	net.Conn
+	prefix []byte
+}
+
+func (p *prefixNetConn) Read(b []byte) (int, error) {
+	if len(p.prefix) > 0 {
+		n := copy(b, p.prefix)
+		p.prefix = p.prefix[n:]
+		return n, nil
+	}
+	return p.Conn.Read(b)
+}
+
+func (s *SQLiteReadServer) performHandshake(c net.Conn) (net.Conn, map[string]string, bool) {
 	for {
 		var lenBuf [4]byte
-		if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
-			return nil, false
+		if _, err := io.ReadFull(c, lenBuf[:1]); err != nil {
+			return c, nil, false
+		}
+		if lenBuf[0] == 0x16 && s.cfg.WireTLS != nil {
+			if _, isTLS := c.(*tls.Conn); !isTLS {
+				tlsConn := tls.Server(&prefixNetConn{Conn: c, prefix: lenBuf[:1]}, s.cfg.WireTLS)
+				if err := tlsConn.Handshake(); err != nil {
+					return c, nil, false
+				}
+				c = tlsConn
+				continue
+			}
+		}
+		if _, err := io.ReadFull(c, lenBuf[1:]); err != nil {
+			return c, nil, false
 		}
 		msgLen := binary.BigEndian.Uint32(lenBuf[:])
 		if msgLen < 8 || msgLen > 8192 {
-			return nil, false
+			return c, nil, false
 		}
 		body := make([]byte, msgLen-4)
 		if _, err := io.ReadFull(c, body); err != nil {
-			return nil, false
+			return c, nil, false
 		}
 		code := binary.BigEndian.Uint32(body[:4])
-		if code == 80877103 || code == 80877104 {
-			// SSLRequest / GSSENCRequest -> decline with 'N'
-			if _, err := c.Write([]byte{'N'}); err != nil {
-				return nil, false
+		if code == 80877103 {
+			// SSLRequest
+			if s.cfg.WireTLS != nil {
+				if err := writeWithDeadline(c, []byte{'S'}, s.cfg.WriteTimeout); err != nil {
+					return c, nil, false
+				}
+				tlsConn := tls.Server(c, s.cfg.WireTLS)
+				if err := tlsConn.Handshake(); err != nil {
+					return c, nil, false
+				}
+				c = tlsConn
+				continue
+			}
+			if err := writeWithDeadline(c, []byte{'N'}, s.cfg.WriteTimeout); err != nil {
+				return c, nil, false
+			}
+			continue
+		}
+		if code == 80877104 {
+			// GSSENCRequest -> decline with 'N'
+			if err := writeWithDeadline(c, []byte{'N'}, s.cfg.WriteTimeout); err != nil {
+				return c, nil, false
 			}
 			continue
 		}
@@ -1399,17 +1659,22 @@ func (s *SQLiteReadServer) performHandshake(c net.Conn) (map[string]string, bool
 			// CancelRequest: body has [4:8]=pid, [8:12]=secret
 			if len(body) >= 12 {
 				targetPID := binary.BigEndian.Uint32(body[4:8])
+				targetSecret := binary.BigEndian.Uint32(body[8:12])
 				s.sessionsMu.Lock()
 				session, ok := s.sessions[targetPID]
 				s.sessionsMu.Unlock()
-				if ok && session.secret == binary.BigEndian.Uint32(body[8:12]) {
-					session.cancel()
+				if ok && session != nil {
+					session.mu.Lock()
+					if session.secret == targetSecret && session.activeQueryCancel != nil {
+						session.activeQueryCancel()
+					}
+					session.mu.Unlock()
 				}
 			}
-			return nil, false
+			return c, nil, false
 		}
 		if code != 196608 {
-			return nil, false
+			return c, nil, false
 		}
 		params := make(map[string]string)
 		rest := body[4:]
@@ -1432,7 +1697,44 @@ func (s *SQLiteReadServer) performHandshake(c net.Conn) (map[string]string, bool
 			i += vEnd + 1
 			params[key] = val
 		}
-		return params, true
+		if s.cfg.EnforceAuth && s.cfg.InternalToken == "" {
+			_ = writePGErrorWithTimeout(c, "FATAL", "28000", "read-engine authentication not configured", s.cfg.WriteTimeout)
+			return c, nil, false
+		}
+		if s.cfg.InternalToken != "" {
+			provided := params["internal_token"]
+			if provided == "" {
+				provided = params["air_internal_token"]
+			}
+			if provided == "" {
+				provided = params["password"]
+			}
+			if provided != "" {
+				if subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.InternalToken)) != 1 {
+					_ = writePGErrorWithTimeout(c, "FATAL", "28P01", "password authentication failed", s.cfg.WriteTimeout)
+					return c, nil, false
+				}
+				return c, params, true
+			}
+			var authReq bytes.Buffer
+			var authCode [4]byte
+			binary.BigEndian.PutUint32(authCode[:], 3)
+			writePGMsg(&authReq, 'R', authCode[:])
+			if err := writeWithDeadline(c, authReq.Bytes(), s.cfg.WriteTimeout); err != nil {
+				return c, nil, false
+			}
+			mtype, pbody, err := readPGMsg(c)
+			if err != nil || mtype != 'p' {
+				_ = writePGErrorWithTimeout(c, "FATAL", "28P01", "password authentication failed", s.cfg.WriteTimeout)
+				return c, nil, false
+			}
+			pw := readCString(pbody, 0)
+			if subtle.ConstantTimeCompare([]byte(pw), []byte(s.cfg.InternalToken)) != 1 {
+				_ = writePGErrorWithTimeout(c, "FATAL", "28P01", "password authentication failed", s.cfg.WriteTimeout)
+				return c, nil, false
+			}
+		}
+		return c, params, true
 	}
 }
 
@@ -1442,27 +1744,19 @@ func (sess *sqliteClientSession) handleSimpleQuery(rawSQL string) bool {
 	if trimmed == "" {
 		writePGEmptyQuery(&out)
 		writePGReadyForQuery(&out, sess.txStatus)
-		_, err := sess.conn.Write(out.Bytes())
-		return err == nil
+		return sess.writeBytes(out.Bytes()) == nil
 	}
 
 	stmts := splitSQLStatements(trimmed)
 	if len(stmts) == 0 {
 		writePGEmptyQuery(&out)
 		writePGReadyForQuery(&out, sess.txStatus)
-		_, err := sess.conn.Write(out.Bytes())
-		return err == nil
+		return sess.writeBytes(out.Bytes()) == nil
 	}
 
 	for _, stmt := range stmts {
 		if err := sess.execSingleStatement(stmt, nil, &out); err != nil {
-			var roErr *SQLiteReadOnlyError
-			sqlState := "42000"
-			if errors.As(err, &roErr) {
-				sqlState = "25006" // ERRCODE_READ_ONLY_SQL_TRANSACTION
-			} else if errors.Is(err, ErrSnapshotBehind) {
-				sqlState = "40001" // ERRCODE_SERIALIZATION_FAILURE (snapshot behind required watermark)
-			}
+			sqlState, _ := sqlStateForReadError(err)
 			writePGErrorBuf(&out, "ERROR", sqlState, err.Error())
 			if sess.txStatus == 'T' {
 				sess.txStatus = 'E'
@@ -1472,15 +1766,14 @@ func (sess *sqliteClientSession) handleSimpleQuery(rawSQL string) bool {
 	}
 
 	writePGReadyForQuery(&out, sess.txStatus)
-	_, err := sess.conn.Write(out.Bytes())
-	return err == nil
+	return sess.writeBytes(out.Bytes()) == nil
 }
 
 var (
 	rePrepareSQL = regexp.MustCompile(`(?is)^PREPARE\s+([a-zA-Z0-9_]+)\s*(?:\([^)]*\))?\s+AS\s+(.+)$`)
 	reExecuteSQL = regexp.MustCompile(`(?is)^EXECUTE\s+([a-zA-Z0-9_]+)\s*(?:\((.*)\))?$`)
 	reDeallocSQL = regexp.MustCompile(`(?is)^DEALLOCATE\s+(?:PREPARE\s+)?([a-zA-Z0-9_]+)$`)
-	reCopyToSQL  = regexp.MustCompile(`(?is)^COPY\s+\((.+)\)\s+TO\s+STDOUT.*$`)
+	reCopyToSQL  = regexp.MustCompile(`(?is)^COPY\s+(?:\((.+)\)|([a-zA-Z0-9_."]+)(?:\s*\(([^)]+)\))?)\s+TO\s+STDOUT(?:\s+.*)?$`)
 )
 
 func translatePGToSQLite(sql string) (string, int) {
@@ -1492,7 +1785,8 @@ func translatePGToSQLite(sql string) (string, int) {
 }
 
 func translatePGToSQLiteStrict(sql string) (string, int, error) {
-	s, maxParam := replaceDollarParamsTokenAware(sql)
+	s := rewritePGDollarAndEscapeStrings(sql)
+	s, maxParam := replaceDollarParamsTokenAware(s)
 	s, err := rewritePGCastsStrict(s)
 	if err != nil {
 		return "", maxParam, err
@@ -1530,7 +1824,7 @@ func (s *SQLiteReadServer) refreshNativeCatalogWithSnap(ctx context.Context, ts 
 	}
 
 	if snap.LSN > 0 {
-		ts.SyncedLSN.Store(snap.LSN)
+		s.setSyncedLSN(ts, snap.LSN)
 	}
 
 	ts.mu.Lock()
@@ -1559,28 +1853,36 @@ func (s *SQLiteReadServer) refreshNativeCatalogWithSnap(ctx context.Context, ts 
 	ts.extCols.Store(BuildExtColMap(tables))
 	s.reconcileAndInvalidatePlans(ts.TenantID, snap.Generation, tables)
 
-	ts.Reader.InvalidatePreparedStmts()
-	ts.Reader.SetReadOnlyAuthorizer(false)
-	defer ts.Reader.SetReadOnlyAuthorizer(true)
-
-	seen := make(map[string]struct{}, len(tables))
-	for _, tbl := range tables {
-		seen[tbl.Name] = struct{}{}
-		if oldID, ok := ts.vtabIDs[tbl.Name]; ok {
-			UnregisterNativeTable(oldID)
+	if err := ts.Reader.RefreshNativeCatalogConn(func(
+		execRaw func(string) error,
+		registerTable func(tenantID, generation string, tbl DiscoveredTable, adapter *Adapter, clog *CLOGResolver, optimizer *QueryOptimizer, adaptive *AdaptiveTracker) (uint64, error),
+	) error {
+		seen := make(map[string]struct{}, len(tables))
+		var regErr error
+		for _, tbl := range tables {
+			seen[tbl.Name] = struct{}{}
+			vid, rerr := registerTable(ts.TenantID, snap.Generation, tbl, s.nativeAdapter, s.nativeCLOG, s.queryOptimizer, s.adaptiveTracker)
+			if rerr != nil {
+				if regErr == nil {
+					regErr = rerr
+				}
+				continue
+			}
+			if oldID, ok := ts.vtabIDs[tbl.Name]; ok && oldID != vid {
+				UnregisterNativeTable(oldID)
+			}
+			ts.vtabIDs[tbl.Name] = vid
 		}
-		vid, err := ts.Reader.RegisterNativeTableWithOptimizer(ts.TenantID, snap.Generation, tbl, s.nativeAdapter, s.nativeCLOG, s.queryOptimizer, s.adaptiveTracker)
-		if err != nil {
-			continue
+		for name, oldID := range ts.vtabIDs {
+			if _, ok := seen[name]; !ok {
+				_ = execRaw(fmt.Sprintf("DROP TABLE IF EXISTS %s;", quoteSQLiteIdent(name)))
+				UnregisterNativeTable(oldID)
+				delete(ts.vtabIDs, name)
+			}
 		}
-		ts.vtabIDs[tbl.Name] = vid
-	}
-	for name, oldID := range ts.vtabIDs {
-		if _, ok := seen[name]; !ok {
-			_ = ts.Reader.Exec(fmt.Sprintf("DROP TABLE IF EXISTS %s;", quoteSQLiteIdent(name)))
-			UnregisterNativeTable(oldID)
-			delete(ts.vtabIDs, name)
-		}
+		return regErr
+	}); err != nil {
+		return err
 	}
 	ts.Generation = snap.Generation
 	ts.catalogLSN = snap.LSN
@@ -1600,7 +1902,7 @@ func (s *SQLiteReadServer) refreshNativeCatalogOnSlot(ctx context.Context, ts *S
 		return nil
 	}
 	if snap.LSN > 0 {
-		ts.SyncedLSN.Store(snap.LSN)
+		s.setSyncedLSN(ts, snap.LSN)
 	}
 	if snap.LSN <= slot.catalogLSN && len(slot.vtabIDs) > 0 && slot.generation == snap.Generation {
 		return nil
@@ -1629,31 +1931,39 @@ func (s *SQLiteReadServer) refreshNativeCatalogOnSlot(ctx context.Context, ts *S
 	ts.extCols.Store(BuildExtColMap(tables))
 	s.reconcileAndInvalidatePlans(ts.TenantID, snap.Generation, tables)
 
-	slot.conn.InvalidatePreparedStmts()
-	slot.conn.SetReadOnlyAuthorizer(false)
-	defer slot.conn.SetReadOnlyAuthorizer(true)
-
-	seen := make(map[string]struct{}, len(tables))
 	totalIndexes := 0
-	for _, tbl := range tables {
-		seen[tbl.Name] = struct{}{}
-		totalIndexes += len(tbl.Indexes)
-		if oldID, ok := slot.vtabIDs[tbl.Name]; ok {
-			UnregisterNativeTable(oldID)
+	if err := slot.conn.RefreshNativeCatalogConn(func(
+		execRaw func(string) error,
+		registerTable func(tenantID, generation string, tbl DiscoveredTable, adapter *Adapter, clog *CLOGResolver, optimizer *QueryOptimizer, adaptive *AdaptiveTracker) (uint64, error),
+	) error {
+		seen := make(map[string]struct{}, len(tables))
+		var regErr error
+		for _, tbl := range tables {
+			seen[tbl.Name] = struct{}{}
+			totalIndexes += len(tbl.Indexes)
+			vid, rerr := registerTable(ts.TenantID, snap.Generation, tbl, s.nativeAdapter, s.nativeCLOG, s.queryOptimizer, s.adaptiveTracker)
+			if rerr != nil {
+				if regErr == nil {
+					regErr = rerr
+				}
+				fmt.Fprintf(os.Stderr, "[air-read-engine] RegisterNativeTable(%s) failed: %v\n", tbl.Name, rerr)
+				continue
+			}
+			if oldID, ok := slot.vtabIDs[tbl.Name]; ok && oldID != vid {
+				UnregisterNativeTable(oldID)
+			}
+			slot.vtabIDs[tbl.Name] = vid
 		}
-		vid, err := slot.conn.RegisterNativeTableWithOptimizer(ts.TenantID, snap.Generation, tbl, s.nativeAdapter, s.nativeCLOG, s.queryOptimizer, s.adaptiveTracker)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[air-read-engine] RegisterNativeTable(%s) failed: %v\n", tbl.Name, err)
-			continue
+		for name, oldID := range slot.vtabIDs {
+			if _, ok := seen[name]; !ok {
+				_ = execRaw(fmt.Sprintf("DROP TABLE IF EXISTS %s;", quoteSQLiteIdent(name)))
+				UnregisterNativeTable(oldID)
+				delete(slot.vtabIDs, name)
+			}
 		}
-		slot.vtabIDs[tbl.Name] = vid
-	}
-	for name, oldID := range slot.vtabIDs {
-		if _, ok := seen[name]; !ok {
-			_ = slot.conn.Exec(fmt.Sprintf("DROP TABLE IF EXISTS %s;", quoteSQLiteIdent(name)))
-			UnregisterNativeTable(oldID)
-			delete(slot.vtabIDs, name)
-		}
+		return regErr
+	}); err != nil {
+		return err
 	}
 	slot.generation = snap.Generation
 	slot.catalogLSN = snap.LSN
@@ -1710,6 +2020,10 @@ func (s *SQLiteReadServer) runReaderQueryWithPlanTyped(
 	onMeta func([]SQLiteColumn) error,
 	onBatch func([][]SQLiteValue) error,
 ) (*SQLiteResult, *PlanDecision, error) {
+	if !ts.acquireQuery() {
+		return nil, nil, ErrInvalidTenant
+	}
+	defer ts.activeWG.Done()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1876,9 +2190,6 @@ func (s *SQLiteReadServer) runReaderQueryWithPlanTyped(
 		}
 	} else if hasWatermarkReq {
 		curLSN := ts.SyncedLSN.Load()
-		if curLSN == 0 {
-			curLSN = s.globalLSN.Load()
-		}
 		if werr := verifySnapshotMeetsWatermark(watermarkReq, ts.getGeneration(), curLSN); werr != nil {
 			return nil, nil, werr
 		}
@@ -1925,7 +2236,7 @@ func (s *SQLiteReadServer) runReaderQueryWithPlanTyped(
 }
 
 func (sess *sqliteClientSession) currentTenantLSN() uint64 {
-	ts, err := sess.srv.getOrCreateTenant(sess.tenantID)
+	ts, err := sess.srv.getExistingTenant(sess.tenantID)
 	if err == nil && ts != nil {
 		if ts.NativeMode && sess.srv.nativeAdapter != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1935,7 +2246,7 @@ func (sess *sqliteClientSession) currentTenantLSN() uint64 {
 				lsn := snap.LSN
 				_ = sess.srv.nativeAdapter.ReleaseSnapshot(snap)
 				if lsn > 0 {
-					ts.SyncedLSN.Store(lsn)
+					sess.srv.setSyncedLSN(ts, lsn)
 					return lsn
 				}
 			}
@@ -2078,7 +2389,62 @@ func tokenizeSQLWords(sql string) []string {
 	return words
 }
 
+type pgSQLError struct {
+	code string
+	msg  string
+}
+
+func (e *pgSQLError) Error() string {
+	return e.msg
+}
+
+func (sess *sqliteClientSession) saveTxState() {
+	saved := make(map[string]string, len(sess.sessionVars))
+	for k, v := range sess.sessionVars {
+		saved[k] = v
+	}
+	sess.txSavedVars = saved
+	sess.txSavedWatermark = sess.reqWatermark
+	sess.hasTxSave = true
+	sess.localSavedVars = make(map[string]savedSessionVar)
+	sess.localSavedWM = nil
+}
+
+func (sess *sqliteClientSession) restoreLocalState() {
+	for k, orig := range sess.localSavedVars {
+		if orig.existed {
+			sess.sessionVars[k] = orig.val
+		} else {
+			delete(sess.sessionVars, k)
+		}
+	}
+	if sess.localSavedWM != nil {
+		sess.reqWatermark = *sess.localSavedWM
+	}
+	sess.txSavedVars = nil
+	sess.localSavedVars = nil
+	sess.localSavedWM = nil
+	sess.hasTxSave = false
+}
+
+func (sess *sqliteClientSession) restoreTxState() {
+	if sess.hasTxSave {
+		if sess.txSavedVars != nil {
+			sess.sessionVars = sess.txSavedVars
+		}
+		sess.reqWatermark = sess.txSavedWatermark
+	}
+	sess.txSavedVars = nil
+	sess.localSavedVars = nil
+	sess.localSavedWM = nil
+	sess.hasTxSave = false
+}
+
 func (sess *sqliteClientSession) execSingleStatement(stmt string, args []string, out *bytes.Buffer) error {
+	return sess.execSingleStatementCtx(nil, stmt, args, out)
+}
+
+func (sess *sqliteClientSession) execSingleStatementCtx(ctx context.Context, stmt string, args []string, out *bytes.Buffer) error {
 	s := strings.TrimSpace(stmt)
 	if s == "" {
 		writePGEmptyQuery(out)
@@ -2091,6 +2457,14 @@ func (sess *sqliteClientSession) execSingleStatement(stmt string, args []string,
 	}
 	head := fields[0]
 
+	if sess.txStatus == 'E' {
+		switch head {
+		case "ROLLBACK", "COMMIT", "END", "DISCARD":
+		default:
+			return &pgSQLError{code: "25P02", msg: "current transaction is aborted, commands ignored until end of transaction block"}
+		}
+	}
+
 	// 1. Transaction control & session utility commands
 	switch head {
 	case "BEGIN", "START":
@@ -2099,26 +2473,36 @@ func (sess *sqliteClientSession) execSingleStatement(stmt string, args []string,
 				return sess.rejectWrite("READ WRITE transactions are not permitted")
 			}
 		}
+		if sess.txStatus == 'I' {
+			sess.saveTxState()
+		}
 		sess.txStatus = 'T'
 		writePGCommandComplete(out, "BEGIN")
 		return nil
 
 	case "COMMIT", "END":
+		if sess.txStatus == 'E' {
+			sess.restoreTxState()
+			sess.txStatus = 'I'
+			writePGCommandComplete(out, "ROLLBACK")
+			return nil
+		}
+		sess.restoreLocalState()
 		sess.txStatus = 'I'
 		writePGCommandComplete(out, "COMMIT")
 		return nil
 
 	case "ROLLBACK":
+		sess.restoreTxState()
 		sess.txStatus = 'I'
 		writePGCommandComplete(out, "ROLLBACK")
 		return nil
 
 	case "DISCARD":
+		sess.restoreTxState()
 		sess.txStatus = 'I'
 		sess.stmts = make(map[string]*sqlitePreparedStmt)
 		sess.portals = make(map[string]*sqlitePortal)
-		sess.reqWatermark = ReadWatermarkRequirement{}
-		delete(sess.sessionVars, "air.read_watermark")
 		writePGCommandComplete(out, "DISCARD ALL")
 		return nil
 
@@ -2161,7 +2545,7 @@ func (sess *sqliteClientSession) execSingleStatement(stmt string, args []string,
 					execArgs = append(execArgs, p)
 				}
 			}
-			return sess.execSingleStatement(ps.OrigSQL, execArgs, out)
+			return sess.execSingleStatementCtx(ctx, ps.OrigSQL, execArgs, out)
 		}
 
 	case "DEALLOCATE":
@@ -2181,13 +2565,23 @@ func (sess *sqliteClientSession) execSingleStatement(stmt string, args []string,
 
 	case "COPY":
 		if m := reCopyToSQL.FindStringSubmatch(s); m != nil {
-			innerSQL := strings.TrimSpace(m[1])
-			return sess.handleCopyToStdout(innerSQL, out)
+			var innerSQL string
+			if strings.TrimSpace(m[1]) != "" {
+				innerSQL = strings.TrimSpace(m[1])
+			} else {
+				table := strings.TrimSpace(m[2])
+				cols := strings.TrimSpace(m[3])
+				if cols == "" {
+					cols = "*"
+				}
+				innerSQL = fmt.Sprintf("SELECT %s FROM %s", cols, table)
+			}
+			return sess.handleCopyToStdoutCtx(ctx, innerSQL, out)
 		}
 		return sess.rejectWrite("COPY FROM is not permitted")
 
 	case "EXPLAIN":
-		return sess.handleExplainStmt(s, args, out)
+		return sess.handleExplainStmtCtx(ctx, s, args, out)
 
 	case "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE":
 		return sess.rejectWrite("DML statements (INSERT/UPDATE/DELETE/MERGE) are not permitted")
@@ -2258,13 +2652,9 @@ func (sess *sqliteClientSession) execSingleStatement(stmt string, args []string,
 	}
 
 	// 3. Execute against the tenant's read-only SQLite connection
-	ts, err := sess.srv.getOrCreateTenant(sess.tenantID)
+	ts, err := sess.srv.getExistingTenant(sess.tenantID)
 	if err != nil {
 		return err
-	}
-	if !ts.NativeMode && sess.srv.cfg.PrimaryConnInfo != "" && sess.tenantID != "postgres" {
-		// If configured with PrimaryConnInfo and not yet synced, sync on demand.
-		_ = sess.srv.SyncFromPrimary(context.Background(), sess.tenantID, sess.srv.cfg.PrimaryConnInfo)
 	}
 
 	sqliteSQL, _, planHit := sess.srv.translateCachedForSession(sess, ts, s, nil)
@@ -2273,8 +2663,13 @@ func (sess *sqliteClientSession) execSingleStatement(stmt string, args []string,
 	}
 	debugf("sql", "simple tenant=%s plan_cache_hit=%v",
 		sess.tenantID, planHit)
+	if ctx == nil {
+		var qCancel context.CancelFunc
+		ctx, qCancel = sess.beginQueryCtx()
+		defer qCancel()
+	}
 	if sess.conn != nil {
-		if err := sess.streamQueryToClient(ts, sqliteSQL, args, nil, out); err != nil {
+		if err := sess.streamQueryToClientCtx(ctx, ts, sqliteSQL, args, nil, out); err != nil {
 			var roErr *SQLiteReadOnlyError
 			if errors.As(err, &roErr) {
 				sess.srv.writesBlocked.Add(1)
@@ -2284,7 +2679,7 @@ func (sess *sqliteClientSession) execSingleStatement(stmt string, args []string,
 		sess.srv.queriesAllowed.Add(1)
 		return nil
 	}
-	res, err := sess.srv.executeReaderQuery(sess.queryCtx(), ts, sqliteSQL, args)
+	res, err := sess.srv.executeReaderQuery(ctx, ts, sqliteSQL, args)
 	if err != nil {
 		var roErr *SQLiteReadOnlyError
 		if errors.As(err, &roErr) {
@@ -2297,17 +2692,31 @@ func (sess *sqliteClientSession) execSingleStatement(stmt string, args []string,
 	return nil
 }
 
+func isSQLSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
 func (sess *sqliteClientSession) handleSetStmt(s string, out *bytes.Buffer) error {
-	// Parse SET <name> = <val> or SET <name> TO <val>
+	// Parse SET [SESSION|LOCAL] <name> = <val> or SET [SESSION|LOCAL] <name> TO <val>
 	rest := strings.TrimSpace(s[3:])
-	rest = strings.TrimPrefix(strings.TrimSpace(rest), "SESSION ")
-	rest = strings.TrimPrefix(strings.TrimSpace(rest), "LOCAL ")
+	isLocal := false
+	parts := strings.Fields(rest)
+	if len(parts) >= 2 && strings.EqualFold(parts[0], "SESSION") && strings.EqualFold(parts[1], "AUTHORIZATION") {
+		return sess.rejectWrite("SET ROLE / SESSION AUTHORIZATION is not permitted on read-only SQLite engine")
+	}
+	if len(rest) >= 8 && strings.EqualFold(rest[:7], "SESSION") && isSQLSpace(rest[7]) {
+		rest = strings.TrimSpace(rest[7:])
+	} else if len(rest) >= 6 && strings.EqualFold(rest[:5], "LOCAL") && isSQLSpace(rest[5]) {
+		isLocal = true
+		rest = strings.TrimSpace(rest[5:])
+	}
+
 	var k, v string
 	if idx := strings.Index(rest, "="); idx >= 0 {
 		k = strings.ToLower(strings.TrimSpace(rest[:idx]))
 		v = strings.Trim(strings.TrimSpace(rest[idx+1:]), "'\"")
 	} else {
-		parts := strings.Fields(rest)
+		parts = strings.Fields(rest)
 		if len(parts) >= 3 && strings.EqualFold(parts[1], "TO") {
 			k = strings.ToLower(parts[0])
 			v = strings.Trim(strings.Join(parts[2:], " "), "'\"")
@@ -2328,12 +2737,52 @@ func (sess *sqliteClientSession) handleSetStmt(s string, out *bytes.Buffer) erro
 			return sess.rejectWrite("cannot disable read-only transaction mode")
 		}
 	}
+	var parsedWM ReadWatermarkRequirement
+	hasWM := false
 	if k == "air.read_watermark" {
+		vl := strings.ToLower(strings.TrimSpace(v))
+		if vl == "" || vl == "off" || vl == "0" || vl == "false" || vl == "no" {
+			return sess.rejectWrite("cannot disable air.read_watermark")
+		}
 		req, err := parseReadWatermark(v)
 		if err != nil {
 			return err
 		}
-		sess.reqWatermark = req
+		if sess.reqWatermark.MinLSN > 0 || sess.reqWatermark.Generation != "" {
+			if sess.reqWatermark.Generation != "" && req.Generation != sess.reqWatermark.Generation {
+				return sess.rejectWrite("cannot change air.read_watermark generation")
+			}
+			if req.MinLSN < sess.reqWatermark.MinLSN {
+				return sess.rejectWrite("cannot lower air.read_watermark")
+			}
+		}
+		parsedWM = req
+		hasWM = true
+	}
+
+	if isLocal {
+		if sess.txStatus != 'T' {
+			// SET LOCAL outside a transaction block is a no-op in PostgreSQL.
+			writePGCommandComplete(out, "SET")
+			return nil
+		}
+		if sess.localSavedVars == nil {
+			sess.localSavedVars = make(map[string]savedSessionVar)
+		}
+		if k != "" {
+			if _, alreadySaved := sess.localSavedVars[k]; !alreadySaved {
+				prevVal, existed := sess.sessionVars[k]
+				sess.localSavedVars[k] = savedSessionVar{val: prevVal, existed: existed}
+			}
+		}
+		if hasWM && sess.localSavedWM == nil {
+			wmCopy := sess.reqWatermark
+			sess.localSavedWM = &wmCopy
+		}
+	}
+
+	if hasWM {
+		sess.reqWatermark = parsedWM
 	}
 	if k != "" {
 		sess.sessionVars[k] = v
@@ -2352,9 +2801,8 @@ func (sess *sqliteClientSession) handleResetStmt(s string, out *bytes.Buffer) er
 				return sess.rejectWrite("cannot reset read-only transaction mode")
 			}
 		}
-		if k == "air.read_watermark" || k == "all" {
-			sess.reqWatermark = ReadWatermarkRequirement{}
-			delete(sess.sessionVars, "air.read_watermark")
+		if k == "air.read_watermark" {
+			return sess.rejectWrite("cannot reset air.read_watermark")
 		}
 		sess.sessionVars["work_mem"] = "4MB"
 	}
@@ -2377,8 +2825,29 @@ func (sess *sqliteClientSession) handleShowStmt(s string, out *bytes.Buffer) err
 	return nil
 }
 
+func writePGCopyTextCell(b *strings.Builder, s string) {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+}
+
 func (sess *sqliteClientSession) handleCopyToStdout(innerSQL string, out *bytes.Buffer) error {
-	ts, err := sess.srv.getOrCreateTenant(sess.tenantID)
+	return sess.handleCopyToStdoutCtx(nil, innerSQL, out)
+}
+
+func (sess *sqliteClientSession) handleCopyToStdoutCtx(ctx context.Context, innerSQL string, out *bytes.Buffer) error {
+	ts, err := sess.srv.getExistingTenant(sess.tenantID)
 	if err != nil {
 		return err
 	}
@@ -2386,8 +2855,13 @@ func (sess *sqliteClientSession) handleCopyToStdout(innerSQL string, out *bytes.
 	if err != nil {
 		return err
 	}
+	if ctx == nil {
+		var qCancel context.CancelFunc
+		ctx, qCancel = sess.beginQueryCtx()
+		defer qCancel()
+	}
 	if sess.conn == nil {
-		res, err := sess.srv.executeReaderQuery(sess.queryCtx(), ts, sq, nil)
+		res, err := sess.srv.executeReaderQuery(ctx, ts, sq, nil)
 		if err != nil {
 			return err
 		}
@@ -2408,7 +2882,7 @@ func (sess *sqliteClientSession) handleCopyToStdout(innerSQL string, out *bytes.
 				if cell.IsNil {
 					line.WriteString(`\N`)
 				} else {
-					line.WriteString(cell.Text)
+					writePGCopyTextCell(&line, cell.Text)
 				}
 			}
 			line.WriteByte('\n')
@@ -2419,14 +2893,16 @@ func (sess *sqliteClientSession) handleCopyToStdout(innerSQL string, out *bytes.
 		return nil
 	}
 
-	sw := newPGStreamWriter(sess.conn, 64*1024)
+	sw := newPGStreamWriterWithTimeout(sess.conn, 64*1024, sess.srv.cfg.WriteTimeout)
 	defer sw.Close()
 	var totalRows int64
 	var lineBuf strings.Builder
+	headerSent := false
 
 	_, _, err = sess.srv.streamReaderQueryWithPlanTyped(
-		sess.queryCtx(), ts, sq, nil, nil, 128,
+		ctx, ts, sq, nil, nil, 128,
 		func(cols []SQLiteColumn) error {
+			headerSent = true
 			sw.takePrefix(out)
 			var hbody bytes.Buffer
 			hbody.WriteByte(0) // text format
@@ -2447,7 +2923,7 @@ func (sess *sqliteClientSession) handleCopyToStdout(innerSQL string, out *bytes.
 					if cell.IsNil {
 						lineBuf.WriteString(`\N`)
 					} else {
-						lineBuf.WriteString(cell.Text)
+						writePGCopyTextCell(&lineBuf, cell.Text)
 					}
 				}
 				lineBuf.WriteByte('\n')
@@ -2470,6 +2946,12 @@ func (sess *sqliteClientSession) handleCopyToStdout(innerSQL string, out *bytes.
 	}
 	sess.srv.queriesAllowed.Add(1)
 	sw.takePrefix(out)
+	if !headerSent {
+		var hbody bytes.Buffer
+		hbody.WriteByte(0)
+		_ = binary.Write(&hbody, binary.BigEndian, uint16(0))
+		writePGMsg(sw.buf, 'H', hbody.Bytes())
+	}
 	writePGMsg(sw.buf, 'c', nil)
 	writePGCommandComplete(sw.buf, fmt.Sprintf("COPY %d", totalRows))
 	return sw.Flush()
@@ -2576,6 +3058,10 @@ func (s *SQLiteReadServer) translateCachedForSession(sess *sqliteClientSession, 
 }
 
 func (sess *sqliteClientSession) handleExplainStmt(s string, args []string, out *bytes.Buffer) error {
+	return sess.handleExplainStmtCtx(nil, s, args, out)
+}
+
+func (sess *sqliteClientSession) handleExplainStmtCtx(ctx context.Context, s string, args []string, out *bytes.Buffer) error {
 	// Strip PostgreSQL EXPLAIN (...) options so SQLite's EXPLAIN QUERY PLAN can run cleanly.
 	upper := strings.ToUpper(s)
 	idx := strings.Index(upper, "SELECT")
@@ -2584,12 +3070,17 @@ func (sess *sqliteClientSession) handleExplainStmt(s string, args []string, out 
 	}
 	analyze := strings.Contains(upper[:idx], "ANALYZE")
 	innerSelect := s[idx:]
-	ts, err := sess.srv.getOrCreateTenant(sess.tenantID)
+	ts, err := sess.srv.getExistingTenant(sess.tenantID)
 	if err != nil {
 		return err
 	}
+	if ctx == nil {
+		var qCancel context.CancelFunc
+		ctx, qCancel = sess.beginQueryCtx()
+		defer qCancel()
+	}
 	sq, _, cacheHit := sess.srv.translateCachedForSession(sess, ts, innerSelect, nil)
-	res, planDecision, err := sess.srv.executeReaderQueryWithPlan(sess.queryCtx(), ts, "EXPLAIN QUERY PLAN "+sq, args)
+	res, planDecision, err := sess.srv.executeReaderQueryWithPlan(ctx, ts, "EXPLAIN QUERY PLAN "+sq, args)
 	if err != nil {
 		return err
 	}
@@ -2597,7 +3088,7 @@ func (sess *sqliteClientSession) handleExplainStmt(s string, args []string, out 
 	var dur time.Duration
 	if analyze {
 		start := time.Now()
-		execRes, execPlan, execErr := sess.srv.executeReaderQueryWithPlan(sess.queryCtx(), ts, sq, args)
+		execRes, execPlan, execErr := sess.srv.executeReaderQueryWithPlan(ctx, ts, sq, args)
 		dur = time.Since(start)
 		if execErr != nil {
 			return execErr
@@ -2650,7 +3141,65 @@ func (sess *sqliteClientSession) handleExplainStmt(s string, args []string, out 
 	return nil
 }
 
+func (sess *sqliteClientSession) recordExtendedError() {
+	sess.inExtendedError = true
+	if sess.txStatus == 'T' {
+		sess.txStatus = 'E'
+	}
+}
+
+func sqlStateForReadError(err error) (string, bool) {
+	var roErr *SQLiteReadOnlyError
+	if errors.As(err, &roErr) {
+		return "25006", true
+	}
+	var pgErr *pgSQLError
+	if errors.As(err, &pgErr) {
+		return pgErr.code, false
+	}
+	if errors.Is(err, ErrSnapshotBehind) {
+		return "40001", false
+	}
+	if errors.Is(err, ErrInvalidTenant) {
+		return "3D000", false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return "57014", false
+	}
+	if errors.Is(err, ErrMemoryBudgetExceeded) {
+		return "53200", false
+	}
+	if errors.Is(err, ErrResultLimitExceeded) {
+		return "54000", false
+	}
+	if errors.Is(err, ErrUnsupportedType) {
+		return "42704", false
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "interrupted"):
+		return "57014", false
+	case strings.Contains(msg, "out of memory"):
+		return "53200", false
+	case strings.Contains(msg, "no such table"):
+		return "42P01", false
+	case strings.Contains(msg, "no such column"):
+		return "42703", false
+	case strings.Contains(msg, "unrecognized configuration parameter"), strings.Contains(msg, "unsupported cast to type"):
+		return "42704", false
+	case strings.Contains(msg, "syntax error"):
+		return "42601", false
+	}
+	return "42000", false
+}
+
 func (sess *sqliteClientSession) handleParse(body []byte) bool {
+	if sess.txStatus == 'E' {
+		sess.recordExtendedError()
+		var out bytes.Buffer
+		writePGErrorBuf(&out, "ERROR", "25P02", "current transaction is aborted, commands ignored until end of transaction block")
+		return sess.writeBytes(out.Bytes()) == nil
+	}
 	off := 0
 	stmtName := readCStringAdv(body, &off)
 	query := readCStringAdv(body, &off)
@@ -2668,21 +3217,25 @@ func (sess *sqliteClientSession) handleParse(body []byte) bool {
 	var schemaVer uint64
 	var gen string
 	if _, _, strictErr := translatePGToSQLiteStrict(query); strictErr != nil {
+		sess.recordExtendedError()
 		var out bytes.Buffer
 		writePGErrorBuf(&out, "ERROR", "42704", strictErr.Error())
-		_, werr := sess.conn.Write(out.Bytes())
-		return werr == nil
+		return sess.writeBytes(out.Bytes()) == nil
 	}
 	searchPath := sess.sessionVars["search_path"]
-	if ts, err := sess.srv.getOrCreateTenant(sess.tenantID); err == nil {
-		sq, pcnt, _ = sess.srv.translateCachedForSession(sess, ts, query, oids)
-		if sess.srv.schemaVersions != nil {
-			schemaVer = sess.srv.schemaVersions.SchemaVersion(sess.tenantID, 0)
-		}
-		gen = ts.Generation
-	} else {
-		sq, pcnt = translatePGToSQLite(query)
+	ts, err := sess.srv.getExistingTenant(sess.tenantID)
+	if err != nil {
+		sess.recordExtendedError()
+		sqlState, _ := sqlStateForReadError(err)
+		var out bytes.Buffer
+		writePGErrorBuf(&out, "ERROR", sqlState, err.Error())
+		return sess.writeBytes(out.Bytes()) == nil
 	}
+	sq, pcnt, _ = sess.srv.translateCachedForSession(sess, ts, query, oids)
+	if sess.srv.schemaVersions != nil {
+		schemaVer = sess.srv.schemaVersions.SchemaVersion(sess.tenantID, 0)
+	}
+	gen = ts.Generation
 	if len(oids) > pcnt {
 		pcnt = len(oids)
 	}
@@ -2698,20 +3251,25 @@ func (sess *sqliteClientSession) handleParse(body []byte) bool {
 	}
 	var out bytes.Buffer
 	writePGMsg(&out, '1', nil) // ParseComplete
-	_, err := sess.conn.Write(out.Bytes())
-	return err == nil
+	return sess.writeBytes(out.Bytes()) == nil
 }
 
 func (sess *sqliteClientSession) handleBind(body []byte) bool {
+	if sess.txStatus == 'E' {
+		sess.recordExtendedError()
+		var out bytes.Buffer
+		writePGErrorBuf(&out, "ERROR", "25P02", "current transaction is aborted, commands ignored until end of transaction block")
+		return sess.writeBytes(out.Bytes()) == nil
+	}
 	off := 0
 	portalName := readCStringAdv(body, &off)
 	stmtName := readCStringAdv(body, &off)
 	ps, ok := sess.stmts[stmtName]
 	if !ok {
+		sess.recordExtendedError()
 		var out bytes.Buffer
 		writePGErrorBuf(&out, "ERROR", "26000", fmt.Sprintf("prepared statement %q does not exist", stmtName))
-		_, _ = sess.conn.Write(out.Bytes())
-		return true
+		return sess.writeBytes(out.Bytes()) == nil
 	}
 
 	// Parameter format codes
@@ -2719,7 +3277,14 @@ func (sess *sqliteClientSession) handleBind(body []byte) bool {
 	if off+2 <= len(body) {
 		nfmt := int(binary.BigEndian.Uint16(body[off : off+2]))
 		off += 2
-		for i := 0; i < nfmt && off+2 <= len(body); i++ {
+		if off+nfmt*2 > len(body) {
+			sess.recordExtendedError()
+			var out bytes.Buffer
+			writePGErrorBuf(&out, "ERROR", "08P01", "malformed bind parameter format codes")
+			_, werr := sess.conn.Write(out.Bytes())
+			return werr == nil
+		}
+		for i := 0; i < nfmt; i++ {
 			fmtCodes = append(fmtCodes, binary.BigEndian.Uint16(body[off:off+2]))
 			off += 2
 		}
@@ -2730,15 +3295,33 @@ func (sess *sqliteClientSession) handleBind(body []byte) bool {
 	if off+2 <= len(body) {
 		nparams := int(binary.BigEndian.Uint16(body[off : off+2]))
 		off += 2
-		for i := 0; i < nparams && off+4 <= len(body); i++ {
+		for i := 0; i < nparams; i++ {
+			if off+4 > len(body) {
+				sess.recordExtendedError()
+				var out bytes.Buffer
+				writePGErrorBuf(&out, "ERROR", "08P01", "truncated bind parameter length")
+				_, werr := sess.conn.Write(out.Bytes())
+				return werr == nil
+			}
 			plen := int32(binary.BigEndian.Uint32(body[off : off+4]))
 			off += 4
-			if plen < 0 {
+			if plen == -1 {
 				args = append(args, "\x00NULL\x00")
 				continue
 			}
+			if plen < -1 {
+				sess.recordExtendedError()
+				var out bytes.Buffer
+				writePGErrorBuf(&out, "ERROR", "08P01", fmt.Sprintf("invalid bind parameter length %d", plen))
+				_, werr := sess.conn.Write(out.Bytes())
+				return werr == nil
+			}
 			if off+int(plen) > len(body) {
-				break
+				sess.recordExtendedError()
+				var out bytes.Buffer
+				writePGErrorBuf(&out, "ERROR", "08P01", "truncated bind parameter value")
+				_, werr := sess.conn.Write(out.Bytes())
+				return werr == nil
 			}
 			rawVal := body[off : off+int(plen)]
 			off += int(plen)
@@ -2757,10 +3340,30 @@ func (sess *sqliteClientSession) handleBind(body []byte) bool {
 		}
 	}
 
+	// Result format codes
+	var resFmtCodes []uint16
+	if off+2 <= len(body) {
+		nres := int(binary.BigEndian.Uint16(body[off : off+2]))
+		off += 2
+		if off+nres*2 > len(body) {
+			sess.recordExtendedError()
+			var out bytes.Buffer
+			writePGErrorBuf(&out, "ERROR", "08P01", "malformed bind result format codes")
+			_, werr := sess.conn.Write(out.Bytes())
+			return werr == nil
+		}
+		resFmtCodes = make([]uint16, nres)
+		for i := 0; i < nres; i++ {
+			resFmtCodes[i] = binary.BigEndian.Uint16(body[off : off+2])
+			off += 2
+		}
+	}
+
 	sess.portals[portalName] = &sqlitePortal{
-		Name: portalName,
-		Stmt: ps,
-		Args: args,
+		Name:          portalName,
+		Stmt:          ps,
+		Args:          args,
+		ResultFormats: resFmtCodes,
 	}
 
 	var out bytes.Buffer
@@ -2799,6 +3402,12 @@ func decodePGParam(raw []byte, isBinary bool, oid uint32) string {
 }
 
 func (sess *sqliteClientSession) handleDescribe(body []byte) bool {
+	if sess.txStatus == 'E' {
+		sess.recordExtendedError()
+		var out bytes.Buffer
+		writePGErrorBuf(&out, "ERROR", "25P02", "current transaction is aborted, commands ignored until end of transaction block")
+		return sess.writeBytes(out.Bytes()) == nil
+	}
 	if len(body) == 0 {
 		return true
 	}
@@ -2807,12 +3416,15 @@ func (sess *sqliteClientSession) handleDescribe(body []byte) bool {
 	name := readCStringAdv(body, &off)
 	var out bytes.Buffer
 
+	qCtx, qCancel := sess.beginQueryCtx()
+	defer qCancel()
+
 	if kind == 'S' {
 		ps, ok := sess.stmts[name]
 		if !ok {
+			sess.recordExtendedError()
 			writePGErrorBuf(&out, "ERROR", "26000", fmt.Sprintf("prepared statement %q does not exist", name))
-			_, err := sess.conn.Write(out.Bytes())
-			return err == nil
+			return sess.writeBytes(out.Bytes()) == nil
 		}
 		// ParameterDescription ('t')
 		var pbuf bytes.Buffer
@@ -2827,7 +3439,17 @@ func (sess *sqliteClientSession) handleDescribe(body []byte) bool {
 		writePGMsg(&out, 't', pbuf.Bytes())
 
 		// Inspect columns via dummy query or emit NoData / RowDescription
-		cols := sess.describeColumns(ps, nil)
+		cols, derr := sess.describeColumnsCtx(qCtx, ps, nil)
+		if derr != nil {
+			sess.recordExtendedError()
+			sqlState, isRO := sqlStateForReadError(derr)
+			if isRO {
+				sess.srv.writesBlocked.Add(1)
+			}
+			out.Reset()
+			writePGErrorBuf(&out, "ERROR", sqlState, derr.Error())
+			return sess.writeBytes(out.Bytes()) == nil
+		}
 		if len(cols) == 0 {
 			writePGMsg(&out, 'n', nil) // NoData
 		} else {
@@ -2836,35 +3458,47 @@ func (sess *sqliteClientSession) handleDescribe(body []byte) bool {
 	} else if kind == 'P' {
 		portal, ok := sess.portals[name]
 		if !ok {
+			sess.recordExtendedError()
 			writePGErrorBuf(&out, "ERROR", "34000", fmt.Sprintf("portal %q does not exist", name))
-			_, err := sess.conn.Write(out.Bytes())
-			return err == nil
+			return sess.writeBytes(out.Bytes()) == nil
 		}
-		cols := sess.describeColumns(portal.Stmt, portal.Args)
+		cols, derr := sess.describeColumnsCtx(qCtx, portal.Stmt, portal.Args)
+		if derr != nil {
+			sess.recordExtendedError()
+			sqlState, isRO := sqlStateForReadError(derr)
+			if isRO {
+				sess.srv.writesBlocked.Add(1)
+			}
+			writePGErrorBuf(&out, "ERROR", sqlState, derr.Error())
+			return sess.writeBytes(out.Bytes()) == nil
+		}
 		if len(cols) == 0 {
 			writePGMsg(&out, 'n', nil)
 		} else {
-			writePGRowDescription(&out, cols)
+			writePGRowDescriptionWithFormats(&out, cols, portal.ResultFormats)
 		}
 	}
-	_, err := sess.conn.Write(out.Bytes())
-	return err == nil
+	return sess.writeBytes(out.Bytes()) == nil
 }
 
-func (sess *sqliteClientSession) describeColumns(ps *sqlitePreparedStmt, args []string) []SQLiteColumn {
+func (sess *sqliteClientSession) describeColumns(ps *sqlitePreparedStmt, args []string) ([]SQLiteColumn, error) {
+	return sess.describeColumnsCtx(sess.queryCtx(), ps, args)
+}
+
+func (sess *sqliteClientSession) describeColumnsCtx(ctx context.Context, ps *sqlitePreparedStmt, args []string) ([]SQLiteColumn, error) {
 	if ps == nil {
-		return nil
+		return nil, nil
 	}
 	trimmed := strings.TrimSpace(ps.OrigSQL)
 	if trimmed == "" {
-		return nil
+		return nil, nil
 	}
 	upper := strings.ToUpper(trimmed)
 	if strings.Contains(upper, "PG_LAST_WAL_REPLAY_LSN()") || strings.Contains(upper, "PG_CURRENT_WAL_LSN()") {
-		return []SQLiteColumn{{Name: "lsn", PGType: PGOIDText, PGSize: -1}}
+		return []SQLiteColumn{{Name: "lsn", PGType: PGOIDText, PGSize: -1}}, nil
 	}
 	if strings.Contains(upper, "SQLITE_VERSION()") {
-		return []SQLiteColumn{{Name: "sqlite_version", PGType: PGOIDText, PGSize: -1}}
+		return []SQLiteColumn{{Name: "sqlite_version", PGType: PGOIDText, PGSize: -1}}, nil
 	}
 	if strings.HasPrefix(upper, "SHOW ") {
 		fields := strings.Fields(trimmed)
@@ -2872,34 +3506,73 @@ func (sess *sqliteClientSession) describeColumns(ps *sqlitePreparedStmt, args []
 		if len(fields) >= 2 {
 			colName = strings.ToLower(fields[1])
 		}
-		return []SQLiteColumn{{Name: colName, PGType: PGOIDText, PGSize: -1}}
+		return []SQLiteColumn{{Name: colName, PGType: PGOIDText, PGSize: -1}}, nil
 	}
 	if !strings.HasPrefix(upper, "SELECT") && !strings.HasPrefix(upper, "WITH") && !strings.HasPrefix(upper, "VALUES") && !strings.HasPrefix(upper, "EXPLAIN") {
-		return nil
+		return nil, nil
 	}
-	_ = sess.revalidatePreparedStmt(ps)
-	ts, err := sess.srv.getOrCreateTenant(sess.tenantID)
+	if err := sess.revalidatePreparedStmt(ps); err != nil {
+		return nil, err
+	}
+	ts, err := sess.srv.getExistingTenant(sess.tenantID)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	cols, err := sess.srv.describeReaderColumns(sess.sessionCtx(), ts, ps.SQLiteSQL)
-	if err != nil {
-		return nil
-	}
-	return cols
+	return sess.srv.describeReaderColumns(ctx, ts, ps.SQLiteSQL)
 }
 
 func (s *SQLiteReadServer) describeReaderColumns(ctx context.Context, ts *SQLiteTenantStore, sqliteSQL string) ([]SQLiteColumn, error) {
+	if !ts.acquireQuery() {
+		return nil, ErrInvalidTenant
+	}
+	defer ts.activeWG.Done()
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && s.cfg.QueryTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.cfg.QueryTimeout)
+		defer cancel()
+	}
+	if s.scheduler != nil {
+		releaseSched, serr := s.scheduler.Acquire(ctx, ts.TenantID)
+		if serr != nil {
+			return nil, serr
+		}
+		defer releaseSched()
+	}
+	if ts.sem != nil {
+		select {
+		case ts.sem <- struct{}{}:
+			defer func() { <-ts.sem }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	watermarkReq, hasWatermarkReq := ReadWatermarkFromContext(ctx)
 	if ts.NativeMode && s.nativeAdapter != nil {
 		gen := s.nativeAdapter.backend.GetTenantGeneration(ts.TenantID)
+		if hasWatermarkReq && watermarkReq.Generation != "" {
+			gen = watermarkReq.Generation
+		}
 		snap, err := s.nativeAdapter.GetSnapshot(ctx, ts.TenantID, gen)
 		if err != nil {
+			if hasWatermarkReq && (errors.Is(err, ErrStaleGeneration) || errors.Is(err, ErrNotFound) || errors.Is(err, context.DeadlineExceeded)) {
+				return nil, &SnapshotBehindError{
+					RequiredGen: watermarkReq.Generation,
+					RequiredLSN: watermarkReq.MinLSN,
+					Reason:      err.Error(),
+				}
+			}
 			return nil, err
 		}
 		defer func() { _ = s.nativeAdapter.ReleaseSnapshot(snap) }()
+		if hasWatermarkReq {
+			if werr := verifySnapshotMeetsWatermark(watermarkReq, snap.Generation, snap.LSN); werr != nil {
+				return nil, werr
+			}
+		}
 
 		if ts.readerPool != nil {
 			select {
@@ -2908,7 +3581,7 @@ func (s *SQLiteReadServer) describeReaderColumns(ctx context.Context, ts *SQLite
 				if rerr := s.refreshNativeCatalogOnSlot(ctx, ts, slot, snap); rerr != nil {
 					return nil, rerr
 				}
-				return slot.conn.DescribeColumns(sqliteSQL)
+				return slot.conn.DescribeColumnsWithContext(ctx, sqliteSQL)
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
@@ -2916,8 +3589,13 @@ func (s *SQLiteReadServer) describeReaderColumns(ctx context.Context, ts *SQLite
 		if rerr := s.refreshNativeCatalogWithSnap(ctx, ts, snap); rerr != nil {
 			return nil, rerr
 		}
+	} else if hasWatermarkReq {
+		curLSN := ts.SyncedLSN.Load()
+		if werr := verifySnapshotMeetsWatermark(watermarkReq, ts.getGeneration(), curLSN); werr != nil {
+			return nil, werr
+		}
 	}
-	return ts.Reader.DescribeColumns(sqliteSQL)
+	return ts.Reader.DescribeColumnsWithContext(ctx, sqliteSQL)
 }
 
 // revalidatePreparedStmt ensures a session-prepared statement is transparently
@@ -2927,7 +3605,7 @@ func (sess *sqliteClientSession) revalidatePreparedStmt(ps *sqlitePreparedStmt) 
 	if ps == nil || sess == nil || sess.srv == nil {
 		return nil
 	}
-	ts, err := sess.srv.getOrCreateTenant(sess.tenantID)
+	ts, err := sess.srv.getExistingTenant(sess.tenantID)
 	if err != nil {
 		return err
 	}
@@ -2955,70 +3633,119 @@ func (sess *sqliteClientSession) revalidatePreparedStmt(ps *sqlitePreparedStmt) 
 }
 
 func (sess *sqliteClientSession) handleExecute(body []byte) bool {
+	if sess.txStatus == 'E' {
+		sess.recordExtendedError()
+		var out bytes.Buffer
+		writePGErrorBuf(&out, "ERROR", "25P02", "current transaction is aborted, commands ignored until end of transaction block")
+		return sess.writeBytes(out.Bytes()) == nil
+	}
 	off := 0
 	portalName := readCStringAdv(body, &off)
+	var maxRows int32
+	if off+4 <= len(body) {
+		maxRows = int32(binary.BigEndian.Uint32(body[off : off+4]))
+	}
 	var out bytes.Buffer
 	portal, ok := sess.portals[portalName]
 	if !ok {
+		sess.recordExtendedError()
 		writePGErrorBuf(&out, "ERROR", "34000", fmt.Sprintf("portal %q does not exist", portalName))
-		_, err := sess.conn.Write(out.Bytes())
-		return err == nil
+		return sess.writeBytes(out.Bytes()) == nil
 	}
 
 	if err := sess.revalidatePreparedStmt(portal.Stmt); err != nil {
-		writePGErrorBuf(&out, "ERROR", "42000", err.Error())
-		_, werr := sess.conn.Write(out.Bytes())
-		return werr == nil
+		sess.recordExtendedError()
+		sqlState, _ := sqlStateForReadError(err)
+		writePGErrorBuf(&out, "ERROR", sqlState, err.Error())
+		return sess.writeBytes(out.Bytes()) == nil
 	}
 
 	// Fast path for prepared SELECT/WITH/VALUES statements: execute using pre-translated
 	// SQLiteSQL + typed ParamOIDs + compiled sqlite3_stmt cache.
-	if ts, terr := sess.srv.getOrCreateTenant(sess.tenantID); terr == nil && portal.Stmt.SQLiteSQL != "" {
+	ts, terr := sess.srv.getExistingTenant(sess.tenantID)
+	if terr != nil {
+		sess.recordExtendedError()
+		sqlState, _ := sqlStateForReadError(terr)
+		writePGErrorBuf(&out, "ERROR", sqlState, terr.Error())
+		return sess.writeBytes(out.Bytes()) == nil
+	}
+	qCtx, qCancel := sess.beginQueryCtx()
+	defer qCancel()
+
+	if portal.Stmt.SQLiteSQL != "" {
 		upper := strings.ToUpper(strings.TrimSpace(portal.Stmt.OrigSQL))
 		if (strings.HasPrefix(upper, "SELECT") || strings.HasPrefix(upper, "WITH") || strings.HasPrefix(upper, "VALUES")) &&
 			!strings.Contains(upper, "PG_LAST_WAL_REPLAY_LSN()") &&
 			!strings.Contains(upper, "PG_CURRENT_WAL_LSN()") &&
 			!strings.Contains(upper, "AIR_RO_STATUS()") &&
 			!strings.Contains(upper, "SQLITE_VERSION()") {
-			debugf("sql", "extended_exec tenant=%s args=%d",
-				sess.tenantID, len(portal.Args))
-			execErr := sess.streamQueryToClient(ts, portal.Stmt.SQLiteSQL, portal.Args, portal.Stmt.ParamOIDs, &out)
+			debugf("sql", "extended_exec tenant=%s args=%d maxRows=%d",
+				sess.tenantID, len(portal.Args), maxRows)
+			if maxRows > 0 || portal.Evaluated {
+				if !portal.Evaluated {
+					res, _, execErr := sess.srv.executeReaderQueryWithPlanTyped(qCtx, ts, portal.Stmt.SQLiteSQL, portal.Args, portal.Stmt.ParamOIDs)
+					if execErr != nil {
+						sess.recordExtendedError()
+						sqlState, isRO := sqlStateForReadError(execErr)
+						if isRO {
+							sess.srv.writesBlocked.Add(1)
+						}
+						writePGErrorBuf(&out, "ERROR", sqlState, execErr.Error())
+						return sess.writeBytes(out.Bytes()) == nil
+					}
+					portal.Result = res
+					portal.RowCursor = 0
+					portal.Evaluated = true
+				}
+				var cols []SQLiteColumn
+				var rows [][]SQLiteValue
+				if portal.Result != nil {
+					cols = portal.Result.Columns
+					rows = portal.Result.Rows
+				}
+				remaining := len(rows) - portal.RowCursor
+				if remaining < 0 {
+					remaining = 0
+				}
+				toSend := remaining
+				suspended := false
+				if maxRows > 0 && int(maxRows) < remaining {
+					toSend = int(maxRows)
+					suspended = true
+				}
+				for i := 0; i < toSend; i++ {
+					writePGDataRowWithFormats(&out, cols, rows[portal.RowCursor+i], portal.ResultFormats)
+				}
+				portal.RowCursor += toSend
+				if suspended {
+					writePGMsg(&out, 's', nil) // PortalSuspended
+				} else {
+					writePGCommandComplete(&out, fmt.Sprintf("SELECT %d", toSend))
+					sess.srv.queriesAllowed.Add(1)
+				}
+				return sess.writeBytes(out.Bytes()) == nil
+			}
+			execErr := sess.streamQueryToClientWithFormatsCtx(qCtx, ts, portal.Stmt.SQLiteSQL, portal.Args, portal.Stmt.ParamOIDs, portal.ResultFormats, &out)
 			if execErr != nil {
-				var roErr *SQLiteReadOnlyError
-				sqlState := "42000"
-				if errors.As(execErr, &roErr) {
+				sess.recordExtendedError()
+				sqlState, isRO := sqlStateForReadError(execErr)
+				if isRO {
 					sess.srv.writesBlocked.Add(1)
-					sqlState = "25006"
-				} else if errors.Is(execErr, ErrSnapshotBehind) {
-					sqlState = "40001"
 				}
 				writePGErrorBuf(&out, "ERROR", sqlState, execErr.Error())
-				if sess.txStatus == 'T' {
-					sess.txStatus = 'E'
-				}
-				_, werr := sess.conn.Write(out.Bytes())
-				return werr == nil
+				return sess.writeBytes(out.Bytes()) == nil
 			}
 			sess.srv.queriesAllowed.Add(1)
 			return true
 		}
 	}
 
-	if err := sess.execSingleStatement(portal.Stmt.OrigSQL, portal.Args, &out); err != nil {
-		var roErr *SQLiteReadOnlyError
-		sqlState := "42000"
-		if errors.As(err, &roErr) {
-			sqlState = "25006"
-		} else if errors.Is(err, ErrSnapshotBehind) {
-			sqlState = "40001"
-		}
+	if err := sess.execSingleStatementCtx(qCtx, portal.Stmt.OrigSQL, portal.Args, &out); err != nil {
+		sess.recordExtendedError()
+		sqlState, _ := sqlStateForReadError(err)
 		writePGErrorBuf(&out, "ERROR", sqlState, err.Error())
-		if sess.txStatus == 'T' {
-			sess.txStatus = 'E'
-		}
 	}
-	_, err := sess.conn.Write(out.Bytes())
-	return err == nil
+	return sess.writeBytes(out.Bytes()) == nil
 }
 
 func (sess *sqliteClientSession) handleClose(body []byte) bool {
@@ -3034,8 +3761,7 @@ func (sess *sqliteClientSession) handleClose(body []byte) bool {
 	}
 	var out bytes.Buffer
 	writePGMsg(&out, '3', nil) // CloseComplete
-	_, err := sess.conn.Write(out.Bytes())
-	return err == nil
+	return sess.writeBytes(out.Bytes()) == nil
 }
 
 // --- PostgreSQL v3 Wire Helpers ---
@@ -3151,10 +3877,42 @@ func writePGError(w io.Writer, severity, sqlState, msg string) error {
 	return err
 }
 
+func writePGErrorWithTimeout(c net.Conn, severity, sqlState, msg string, timeout time.Duration) error {
+	var buf bytes.Buffer
+	writePGErrorBuf(&buf, severity, sqlState, msg)
+	return writeWithDeadline(c, buf.Bytes(), timeout)
+}
+
+func colResultFormat(formats []uint16, colIdx int) uint16 {
+	if len(formats) == 0 {
+		return 0
+	}
+	if len(formats) == 1 {
+		return formats[0]
+	}
+	if colIdx < len(formats) {
+		return formats[colIdx]
+	}
+	return 0
+}
+
+func supportsBinaryResultOID(oid uint32) bool {
+	switch oid {
+	case PGOIDBool, PGOIDInt4, PGOIDInt8, PGOIDFloat8, PGOIDBytea:
+		return true
+	default:
+		return false
+	}
+}
+
 func writePGRowDescription(buf *bytes.Buffer, cols []SQLiteColumn) {
+	writePGRowDescriptionWithFormats(buf, cols, nil)
+}
+
+func writePGRowDescriptionWithFormats(buf *bytes.Buffer, cols []SQLiteColumn, formats []uint16) {
 	var b bytes.Buffer
 	_ = binary.Write(&b, binary.BigEndian, uint16(len(cols)))
-	for _, col := range cols {
+	for i, col := range cols {
 		b.WriteString(col.Name)
 		b.WriteByte(0)
 		_ = binary.Write(&b, binary.BigEndian, uint32(0)) // table OID
@@ -3170,7 +3928,11 @@ func writePGRowDescription(buf *bytes.Buffer, cols []SQLiteColumn) {
 		_ = binary.Write(&b, binary.BigEndian, oid)
 		_ = binary.Write(&b, binary.BigEndian, sz)
 		_ = binary.Write(&b, binary.BigEndian, int32(-1)) // type modifier
-		_ = binary.Write(&b, binary.BigEndian, uint16(0)) // text format code
+		fmtCode := colResultFormat(formats, i)
+		if fmtCode != 1 || !supportsBinaryResultOID(oid) {
+			fmtCode = 0
+		}
+		_ = binary.Write(&b, binary.BigEndian, fmtCode)
 	}
 	writePGMsg(buf, 'T', b.Bytes())
 }
@@ -3182,20 +3944,105 @@ var pgRowBufPool = sync.Pool{
 }
 
 func writePGDataRow(buf *bytes.Buffer, row []SQLiteValue) {
+	writePGDataRowWithFormats(buf, nil, row, nil)
+}
+
+func writePGDataRowWithFormats(buf *bytes.Buffer, cols []SQLiteColumn, row []SQLiteValue, formats []uint16) {
 	b := pgRowBufPool.Get().(*bytes.Buffer)
 	b.Reset()
 	var hdr [4]byte
 	binary.BigEndian.PutUint16(hdr[:2], uint16(len(row)))
 	b.Write(hdr[:2])
-	for _, cell := range row {
+	for i, cell := range row {
 		if cell.IsNil {
 			binary.BigEndian.PutUint32(hdr[:], 0xffffffff)
 			b.Write(hdr[:])
-		} else {
-			binary.BigEndian.PutUint32(hdr[:], uint32(len(cell.Text)))
-			b.Write(hdr[:])
-			b.WriteString(cell.Text)
+			continue
 		}
+		var oid uint32
+		if i < len(cols) {
+			oid = cols[i].PGType
+		}
+		if colResultFormat(formats, i) == 1 && supportsBinaryResultOID(oid) {
+			switch oid {
+			case PGOIDBool:
+				var bv byte
+				if cell.Int64 != 0 || cell.Text == "1" || strings.EqualFold(cell.Text, "t") || strings.EqualFold(cell.Text, "true") {
+					bv = 1
+				}
+				binary.BigEndian.PutUint32(hdr[:], 1)
+				b.Write(hdr[:])
+				b.WriteByte(bv)
+				continue
+			case PGOIDInt4:
+				iv := cell.Int64
+				ok := cell.Type == 1
+				if !ok {
+					if parsed, perr := strconv.ParseInt(cell.Text, 10, 32); perr == nil {
+						iv = parsed
+						ok = true
+					}
+				}
+				if ok {
+					binary.BigEndian.PutUint32(hdr[:], 4)
+					b.Write(hdr[:])
+					var v4 [4]byte
+					binary.BigEndian.PutUint32(v4[:], uint32(int32(iv)))
+					b.Write(v4[:])
+					continue
+				}
+			case PGOIDInt8:
+				iv := cell.Int64
+				ok := cell.Type == 1
+				if !ok {
+					if parsed, perr := strconv.ParseInt(cell.Text, 10, 64); perr == nil {
+						iv = parsed
+						ok = true
+					}
+				}
+				if ok {
+					binary.BigEndian.PutUint32(hdr[:], 8)
+					b.Write(hdr[:])
+					var v8 [8]byte
+					binary.BigEndian.PutUint64(v8[:], uint64(iv))
+					b.Write(v8[:])
+					continue
+				}
+			case PGOIDFloat8:
+				fv := cell.Float
+				ok := cell.Type == 2
+				if !ok && cell.Type == 1 {
+					fv = float64(cell.Int64)
+					ok = true
+				}
+				if !ok {
+					if parsed, perr := strconv.ParseFloat(cell.Text, 64); perr == nil {
+						fv = parsed
+						ok = true
+					}
+				}
+				if ok {
+					binary.BigEndian.PutUint32(hdr[:], 8)
+					b.Write(hdr[:])
+					var v8 [8]byte
+					binary.BigEndian.PutUint64(v8[:], math.Float64bits(fv))
+					b.Write(v8[:])
+					continue
+				}
+			case PGOIDBytea:
+				raw := cell.Blob
+				if raw == nil {
+					raw = []byte(cell.Text)
+				}
+				binary.BigEndian.PutUint32(hdr[:], uint32(len(raw)))
+				b.Write(hdr[:])
+				b.Write(raw)
+				continue
+			}
+		}
+		binary.BigEndian.PutUint32(hdr[:], uint32(len(cell.Text)))
+		b.Write(hdr[:])
+		b.WriteString(cell.Text)
 	}
 	writePGMsg(buf, 'D', b.Bytes())
 	if b.Cap() <= 64*1024 {
@@ -3263,6 +4110,8 @@ func writeResultSetStream(w io.Writer, prefix *bytes.Buffer, cols []SQLiteColumn
 
 type pgStreamWriter struct {
 	w              io.Writer
+	conn           net.Conn
+	writeTimeout   time.Duration
 	buf            *bytes.Buffer
 	flushThreshold int
 	flushed        bool
@@ -3270,13 +4119,20 @@ type pgStreamWriter struct {
 }
 
 func newPGStreamWriter(w io.Writer, flushThreshold int) *pgStreamWriter {
+	return newPGStreamWriterWithTimeout(w, flushThreshold, 0)
+}
+
+func newPGStreamWriterWithTimeout(w io.Writer, flushThreshold int, writeTimeout time.Duration) *pgStreamWriter {
 	if flushThreshold <= 0 {
 		flushThreshold = 64 * 1024
 	}
 	buf := pgRowBufPool.Get().(*bytes.Buffer)
 	buf.Reset()
+	conn, _ := w.(net.Conn)
 	return &pgStreamWriter{
 		w:              w,
+		conn:           conn,
+		writeTimeout:   writeTimeout,
 		buf:            buf,
 		flushThreshold: flushThreshold,
 	}
@@ -3304,8 +4160,14 @@ func (sw *pgStreamWriter) flushIfNeeded(force bool) error {
 		return nil
 	}
 	if force || sw.buf.Len() >= sw.flushThreshold {
-		if _, err := sw.w.Write(sw.buf.Bytes()); err != nil {
-			return err
+		if sw.conn != nil && sw.writeTimeout > 0 {
+			if err := writeWithDeadline(sw.conn, sw.buf.Bytes(), sw.writeTimeout); err != nil {
+				return err
+			}
+		} else {
+			if _, err := sw.w.Write(sw.buf.Bytes()); err != nil {
+				return err
+			}
 		}
 		sw.flushed = true
 		sw.buf.Reset()
@@ -3324,23 +4186,41 @@ func (sw *pgStreamWriter) DiscardUnsent() {
 }
 
 func (sess *sqliteClientSession) streamQueryToClient(ts *SQLiteTenantStore, sqliteSQL string, args []string, paramOIDs []uint32, prefix *bytes.Buffer) error {
-	sw := newPGStreamWriter(sess.conn, 64*1024)
+	return sess.streamQueryToClientWithFormatsCtx(sess.queryCtx(), ts, sqliteSQL, args, paramOIDs, nil, prefix)
+}
+
+func (sess *sqliteClientSession) streamQueryToClientCtx(ctx context.Context, ts *SQLiteTenantStore, sqliteSQL string, args []string, paramOIDs []uint32, prefix *bytes.Buffer) error {
+	return sess.streamQueryToClientWithFormatsCtx(ctx, ts, sqliteSQL, args, paramOIDs, nil, prefix)
+}
+
+func (sess *sqliteClientSession) streamQueryToClientWithFormats(ts *SQLiteTenantStore, sqliteSQL string, args []string, paramOIDs []uint32, resultFormats []uint16, prefix *bytes.Buffer) error {
+	return sess.streamQueryToClientWithFormatsCtx(sess.queryCtx(), ts, sqliteSQL, args, paramOIDs, resultFormats, prefix)
+}
+
+func (sess *sqliteClientSession) streamQueryToClientWithFormatsCtx(ctx context.Context, ts *SQLiteTenantStore, sqliteSQL string, args []string, paramOIDs []uint32, resultFormats []uint16, prefix *bytes.Buffer) error {
+	var writeTimeout time.Duration
+	if sess.srv != nil {
+		writeTimeout = sess.srv.cfg.WriteTimeout
+	}
+	sw := newPGStreamWriterWithTimeout(sess.conn, 64*1024, writeTimeout)
 	defer sw.Close()
 
 	var totalRows int64
+	var streamCols []SQLiteColumn
 	_, _, err := sess.srv.streamReaderQueryWithPlanTyped(
-		sess.queryCtx(), ts, sqliteSQL, args, paramOIDs, 128,
+		ctx, ts, sqliteSQL, args, paramOIDs, 128,
 		func(cols []SQLiteColumn) error {
+			streamCols = cols
 			sw.takePrefix(prefix)
 			if len(cols) > 0 {
-				writePGRowDescription(sw.buf, cols)
+				writePGRowDescriptionWithFormats(sw.buf, cols, resultFormats)
 				return sw.flushIfNeeded(false)
 			}
 			return nil
 		},
 		func(rows [][]SQLiteValue) error {
 			for _, r := range rows {
-				writePGDataRow(sw.buf, r)
+				writePGDataRowWithFormats(sw.buf, streamCols, r, resultFormats)
 				totalRows++
 				if ferr := sw.flushIfNeeded(false); ferr != nil {
 					return ferr
@@ -3371,28 +4251,136 @@ func writeSingleTextCellResult(buf *bytes.Buffer, colName, val string) {
 func splitSQLStatements(sql string) []string {
 	var out []string
 	var cur strings.Builder
-	inSingle := false
-	inDouble := false
-	for i := 0; i < len(sql); i++ {
+	n := len(sql)
+	i := 0
+	for i < n {
 		c := sql[i]
-		if c == '\'' && !inDouble {
-			inSingle = !inSingle
-			cur.WriteByte(c)
+		// Line comment: -- ... \n
+		if c == '-' && i+1 < n && sql[i+1] == '-' {
+			start := i
+			i += 2
+			for i < n && sql[i] != '\n' {
+				i++
+			}
+			cur.WriteString(sql[start:i])
 			continue
 		}
-		if c == '"' && !inSingle {
-			inDouble = !inDouble
-			cur.WriteByte(c)
+		// Nested block comment: /* ... */
+		if c == '/' && i+1 < n && sql[i+1] == '*' {
+			start := i
+			i += 2
+			depth := 1
+			for i < n && depth > 0 {
+				if sql[i] == '/' && i+1 < n && sql[i+1] == '*' {
+					depth++
+					i += 2
+				} else if sql[i] == '*' && i+1 < n && sql[i+1] == '/' {
+					depth--
+					i += 2
+				} else {
+					i++
+				}
+			}
+			cur.WriteString(sql[start:i])
 			continue
 		}
-		if c == ';' && !inSingle && !inDouble {
+		// PostgreSQL E'...' backslash-escaped string
+		if (c == 'E' || c == 'e') && i+1 < n && sql[i+1] == '\'' {
+			isIdentPrev := false
+			if i > 0 {
+				prev := sql[i-1]
+				isIdentPrev = (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_'
+			}
+			if !isIdentPrev {
+				start := i
+				i += 2
+				for i < n {
+					if sql[i] == '\\' && i+1 < n {
+						i += 2
+						continue
+					}
+					if sql[i] == '\'' {
+						if i+1 < n && sql[i+1] == '\'' {
+							i += 2
+							continue
+						}
+						i++
+						break
+					}
+					i++
+				}
+				cur.WriteString(sql[start:i])
+				continue
+			}
+		}
+		// Standard single-quoted string '...'
+		if c == '\'' {
+			start := i
+			i++
+			for i < n {
+				if sql[i] == '\'' {
+					if i+1 < n && sql[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			cur.WriteString(sql[start:i])
+			continue
+		}
+		// Double-quoted identifier "..."
+		if c == '"' {
+			start := i
+			i++
+			for i < n {
+				if sql[i] == '"' {
+					if i+1 < n && sql[i+1] == '"' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			cur.WriteString(sql[start:i])
+			continue
+		}
+		// Dollar-quoted string $$...$$ or $tag$...$tag$
+		if c == '$' {
+			tagEnd := i + 1
+			for tagEnd < n && ((sql[tagEnd] >= 'a' && sql[tagEnd] <= 'z') ||
+				(sql[tagEnd] >= 'A' && sql[tagEnd] <= 'Z') ||
+				(sql[tagEnd] >= '0' && sql[tagEnd] <= '9') ||
+				sql[tagEnd] == '_') {
+				tagEnd++
+			}
+			if tagEnd < n && sql[tagEnd] == '$' {
+				tag := sql[i : tagEnd+1]
+				if closeIdx := strings.Index(sql[tagEnd+1:], tag); closeIdx >= 0 {
+					end := tagEnd + 1 + closeIdx + len(tag)
+					cur.WriteString(sql[i:end])
+					i = end
+				} else {
+					cur.WriteString(sql[i:])
+					i = n
+				}
+				continue
+			}
+		}
+		if c == ';' {
 			if s := strings.TrimSpace(cur.String()); s != "" {
 				out = append(out, s)
 			}
 			cur.Reset()
+			i++
 			continue
 		}
 		cur.WriteByte(c)
+		i++
 	}
 	if s := strings.TrimSpace(cur.String()); s != "" {
 		out = append(out, s)

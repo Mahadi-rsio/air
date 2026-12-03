@@ -15,25 +15,18 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+
+	"github.com/Mahadi-rsio/air/internal/tenant"
 )
 
 func ConstantTimeEquals(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-// ValidateTenantID checks that id is 1..63 chars of [A-Za-z0-9_-].
+// ValidateTenantID enforces strict non-traversable tenant identifier rules via tenant.ValidateID.
 func ValidateTenantID(id string) bool {
-	if len(id) == 0 || len(id) > 63 {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		c := id[i]
-		isAlnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-		if !isAlnum && c != '_' && c != '-' {
-			return false
-		}
-	}
-	return true
+	return tenant.ValidateID(id) == nil
 }
 
 // ParseSNITenant extracts the leading subdomain label from sniHost, ignoring IPv4/IPv6 literals and single-label hosts.
@@ -159,6 +152,115 @@ func SCRAMSHA256ClientAuth(rw io.ReadWriter, user, password string) error {
 	return nil
 }
 
+// SCRAMSHA256ServerAuth performs server-side SCRAM-SHA-256 SASL exchange against a PostgreSQL client stream.
+func SCRAMSHA256ServerAuth(rw io.ReadWriter, expectedPassword string) error {
+	if _, err := rw.Write(BuildAuthSASL("SCRAM-SHA-256")); err != nil {
+		return fmt.Errorf("failed to write AuthenticationSASL: %w", err)
+	}
+
+	mtype, mbody, err := ReadPGPacket(rw)
+	if err != nil || mtype != 'p' {
+		return fmt.Errorf("expected SASLInitialResponse")
+	}
+	off := 0
+	mech := ReadCStr(mbody, &off)
+	if mech != "SCRAM-SHA-256" || off+4 > len(mbody) {
+		return fmt.Errorf("unsupported SASL mechanism %q", mech)
+	}
+	initLen := int(int32(binary.BigEndian.Uint32(mbody[off : off+4])))
+	off += 4
+	if initLen <= 0 || off+initLen > len(mbody) {
+		return fmt.Errorf("malformed SASLInitialResponse")
+	}
+	clientFirst := string(mbody[off : off+initLen])
+	// Strip GS2 header (e.g. "n,," or "y,,")
+	var clientFirstBare string
+	if strings.HasPrefix(clientFirst, "n,,") || strings.HasPrefix(clientFirst, "y,,") {
+		clientFirstBare = clientFirst[3:]
+	} else {
+		return fmt.Errorf("unsupported SCRAM GS2 header")
+	}
+	var clientNonce string
+	for _, tok := range strings.Split(clientFirstBare, ",") {
+		if strings.HasPrefix(tok, "r=") {
+			clientNonce = tok[2:]
+			break
+		}
+	}
+	if clientNonce == "" {
+		return fmt.Errorf("missing client nonce")
+	}
+
+	var randNonce [18]byte
+	if _, err := rand.Read(randNonce[:]); err != nil {
+		return fmt.Errorf("rand.Read failed: %w", err)
+	}
+	var salt [16]byte
+	if _, err := rand.Read(salt[:]); err != nil {
+		return fmt.Errorf("rand.Read salt failed: %w", err)
+	}
+	const iterations = 4096
+	serverNonce := clientNonce + base64.StdEncoding.EncodeToString(randNonce[:])
+	saltB64 := base64.StdEncoding.EncodeToString(salt[:])
+	serverFirst := fmt.Sprintf("r=%s,s=%s,i=%d", serverNonce, saltB64, iterations)
+
+	if _, err := rw.Write(BuildAuthSASLContinue(serverFirst)); err != nil {
+		return fmt.Errorf("failed to write AuthenticationSASLContinue: %w", err)
+	}
+
+	mtype, mbody, err = ReadPGPacket(rw)
+	if err != nil || mtype != 'p' {
+		return fmt.Errorf("expected SASLResponse")
+	}
+	clientFinal := string(mbody)
+	pIdx := strings.LastIndex(clientFinal, ",p=")
+	if pIdx < 0 {
+		return fmt.Errorf("missing SCRAM client proof")
+	}
+	clientFinalWithoutProof := clientFinal[:pIdx]
+	proofB64 := clientFinal[pIdx+3:]
+	clientProof, err := base64.StdEncoding.DecodeString(proofB64)
+	if err != nil || len(clientProof) != 32 {
+		return fmt.Errorf("invalid SCRAM client proof encoding")
+	}
+
+	var gotNonce string
+	for _, tok := range strings.Split(clientFinalWithoutProof, ",") {
+		if strings.HasPrefix(tok, "r=") {
+			gotNonce = tok[2:]
+			break
+		}
+	}
+	if gotNonce != serverNonce {
+		return fmt.Errorf("SCRAM nonce mismatch")
+	}
+
+	saltedPW, err := pbkdf2.Key(sha256.New, expectedPassword, salt[:], iterations, 32)
+	if err != nil {
+		return fmt.Errorf("PBKDF2 failed: %w", err)
+	}
+	clientKey := hmacSHA256(saltedPW, "Client Key")
+	storedKey := sha256Bytes(clientKey)
+	authMsg := clientFirstBare + "," + serverFirst + "," + clientFinalWithoutProof
+	clientSig := hmacSHA256(storedKey, authMsg)
+
+	recoveredClientKey := make([]byte, 32)
+	for i := range recoveredClientKey {
+		recoveredClientKey[i] = clientProof[i] ^ clientSig[i]
+	}
+	if subtle.ConstantTimeCompare(sha256Bytes(recoveredClientKey), storedKey) != 1 {
+		return fmt.Errorf("SCRAM password verification failed")
+	}
+
+	serverKey := hmacSHA256(saltedPW, "Server Key")
+	serverSig := hmacSHA256(serverKey, authMsg)
+	serverFinal := "v=" + base64.StdEncoding.EncodeToString(serverSig)
+	if _, err := rw.Write(BuildAuthSASLFinal(serverFinal)); err != nil {
+		return fmt.Errorf("failed to write AuthenticationSASLFinal: %w", err)
+	}
+	return nil
+}
+
 // CancelTarget identifies the backend PostgreSQL process for CancelRequest forwarding.
 type CancelTarget struct {
 	TLS           *tls.Config
@@ -167,6 +269,7 @@ type CancelTarget struct {
 	Port          int
 	BackendPID    uint32
 	BackendSecret uint32
+	IsPGBackend   bool
 }
 
 // CancelRegistry maps gateway-issued (pid, secret) pairs from BackendKeyData
@@ -176,13 +279,57 @@ type CancelRegistry struct {
 	mu       sync.Mutex
 	targets  map[uint64]CancelTarget
 	sessions map[uint64]func()
+	nodeID   uint16
+	slotSeq  atomic.Uint32
 }
 
 func NewCancelRegistry() *CancelRegistry {
 	return &CancelRegistry{
 		targets:  make(map[uint64]CancelTarget),
 		sessions: make(map[uint64]func()),
+		nodeID:   1,
 	}
+}
+
+// SetNodeID configures the 12-bit gateway node ID (1..4095) encoded into gwPID[31:20].
+func (r *CancelRegistry) SetNodeID(nodeID uint16) {
+	if r == nil {
+		return
+	}
+	id := nodeID & 0xFFF
+	if id == 0 {
+		id = 1
+	}
+	r.mu.Lock()
+	r.nodeID = id
+	r.mu.Unlock()
+}
+
+// NodeID returns the configured 12-bit gateway node ID.
+func (r *CancelRegistry) NodeID() uint16 {
+	if r == nil {
+		return 1
+	}
+	r.mu.Lock()
+	id := r.nodeID
+	r.mu.Unlock()
+	if id == 0 {
+		return 1
+	}
+	return id
+}
+
+// AllocGWPID allocates a gateway-wide gwPID encoding nodeID[31:20] and localConnSlot[19:0].
+func (r *CancelRegistry) AllocGWPID() uint32 {
+	node := uint32(r.NodeID()) & 0xFFF
+	slot := r.slotSeq.Add(1) & 0xFFFFF
+	if slot == 0 {
+		slot = r.slotSeq.Add(1) & 0xFFFFF
+		if slot == 0 {
+			slot = 1
+		}
+	}
+	return (node << 20) | slot
 }
 
 func cancelKey(pid, secret uint32) uint64 {

@@ -75,6 +75,33 @@ func BuildAuthCleartext() []byte {
 	return BuildPGMessage('R', body[:])
 }
 
+func BuildAuthSASL(mechanisms ...string) []byte {
+	var body [4]byte
+	binary.BigEndian.PutUint32(body[:], 10)
+	buf := append([]byte(nil), body[:]...)
+	for _, m := range mechanisms {
+		buf = appendCStr(buf, m)
+	}
+	buf = append(buf, 0)
+	return BuildPGMessage('R', buf)
+}
+
+func BuildAuthSASLContinue(serverFirst string) []byte {
+	var body [4]byte
+	binary.BigEndian.PutUint32(body[:], 11)
+	buf := append([]byte(nil), body[:]...)
+	buf = append(buf, serverFirst...)
+	return BuildPGMessage('R', buf)
+}
+
+func BuildAuthSASLFinal(serverFinal string) []byte {
+	var body [4]byte
+	binary.BigEndian.PutUint32(body[:], 12)
+	buf := append([]byte(nil), body[:]...)
+	buf = append(buf, serverFinal...)
+	return BuildPGMessage('R', buf)
+}
+
 func BuildParamStatus(k, v string) []byte {
 	var body []byte
 	body = appendCStr(body, k)
@@ -103,6 +130,13 @@ func BuildSimpleQuery(sql string) []byte {
 
 func BuildSyncMessage() []byte {
 	return BuildPGMessage('S', nil)
+}
+
+func BuildCloseMessage(kind byte, name string) []byte {
+	body := make([]byte, 0, 2+len(name))
+	body = append(body, kind)
+	body = appendCStr(body, name)
+	return BuildPGMessage('C', body)
 }
 
 func BuildParseMessage(name, query string, oids []uint32) []byte {
@@ -164,6 +198,39 @@ func ReadPGPacket(r io.Reader) (byte, []byte, error) {
 		return 0, nil, err
 	}
 	return msgType, body, nil
+}
+
+// ReadPGPacketSlab reads a typed PostgreSQL packet, borrowing a 16KB slab buffer
+// from slabPool when bodyLen <= SlabSize. Callers must invoke the returned release
+// function once they are done with body.
+func ReadPGPacketSlab(r io.Reader) (byte, []byte, func(), error) {
+	var hdr [5]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return 0, nil, nil, err
+	}
+	msgType := hdr[0]
+	length := binary.BigEndian.Uint32(hdr[1:5])
+	if length < 4 || length > MaxPGPacketBytes {
+		return 0, nil, nil, fmt.Errorf("invalid PG packet length: %d", length)
+	}
+	bodyLen := int(length - 4)
+	if bodyLen == 0 {
+		return msgType, nil, func() {}, nil
+	}
+	if bodyLen <= SlabSize {
+		bp := getSlab()
+		body := (*bp)[:bodyLen]
+		if _, err := io.ReadFull(r, body); err != nil {
+			putSlab(bp)
+			return 0, nil, nil, err
+		}
+		return msgType, body, func() { putSlab(bp) }, nil
+	}
+	body := make([]byte, bodyLen)
+	if _, err := io.ReadFull(r, body); err != nil {
+		return 0, nil, nil, err
+	}
+	return msgType, body, func() {}, nil
 }
 
 // ParseStartupParams parses key/value pairs from a StartupMessage body (after version word).

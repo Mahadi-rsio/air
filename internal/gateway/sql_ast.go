@@ -88,9 +88,10 @@ type SQLStmtAST struct {
 	HasModCTE     bool
 	HasSysCatalog bool
 	CopyToStdout  bool
-	CopyFrom      bool
-	SetReadOnly   bool
-	MutatingFunc  string
+	CopyFrom       bool
+	SetReadOnly    bool
+	SessionPinning bool
+	MutatingFunc   string
 }
 
 // SQLScriptAST holds all parsed statements in a SQL request.
@@ -426,6 +427,8 @@ func parseSingleStmtAST(toks []ASTToken) *SQLStmtAST {
 		}
 	}
 
+	ast.SessionPinning = detectSessionPinning(toks)
+
 	// Early return for purely write/DDL/tx statements
 	switch ast.Kind {
 	case StmtInsert, StmtUpdate, StmtDelete, StmtMerge, StmtDDL, StmtTx, StmtPrepare, StmtExecute, StmtShow, StmtDiscard, StmtDeallocate:
@@ -445,6 +448,86 @@ func parseSingleStmtAST(toks []ASTToken) *SQLStmtAST {
 
 func (ast *SQLStmtAST) addFeature(cat CapabilityCategory, name string) {
 	ast.Features = append(ast.Features, FeatureRef{Category: cat, Name: name})
+}
+
+func detectSessionPinning(toks []ASTToken) bool {
+	if len(toks) == 0 {
+		return false
+	}
+	head := toks[0].Upper
+	switch head {
+	case "LISTEN", "UNLISTEN":
+		return true
+	case "CREATE":
+		for i := 1; i < len(toks) && i <= 4; i++ {
+			if toks[i].Upper == "TEMP" || toks[i].Upper == "TEMPORARY" {
+				return true
+			}
+			if toks[i].Upper == "TABLE" || toks[i].Upper == "VIEW" || toks[i].Upper == "SEQUENCE" {
+				break
+			}
+		}
+	case "SET", "RESET":
+		i := 1
+		if i+1 < len(toks) && toks[i].Upper == "SESSION" && toks[i+1].Upper == "AUTHORIZATION" {
+			return true
+		}
+		if i < len(toks) && (toks[i].Upper == "SESSION" || toks[i].Upper == "LOCAL") {
+			i++
+		}
+		if i < len(toks) {
+			if toks[i].Upper == "ROLE" {
+				return true
+			}
+			if toks[i].Upper == "SESSION" && i+1 < len(toks) && toks[i+1].Upper == "AUTHORIZATION" {
+				return true
+			}
+		}
+	case "DECLARE":
+		for i := 1; i+1 < len(toks); i++ {
+			if toks[i].Upper == "WITH" && toks[i+1].Upper == "HOLD" {
+				return true
+			}
+		}
+	}
+
+	for i := 0; i < len(toks); i++ {
+		w := toks[i].Upper
+		if strings.HasPrefix(w, "PG_ADVISORY_LOCK") ||
+			strings.HasPrefix(w, "PG_TRY_ADVISORY_LOCK") ||
+			strings.HasPrefix(w, "PG_ADVISORY_UNLOCK") {
+			return true
+		}
+		if w == "SET_CONFIG" && i+1 < len(toks) && toks[i+1].Raw == "(" {
+			// Check 3rd argument (is_local): if false / 'f' / 'false' / 0, it's session-scoped.
+			depth := 1
+			argIdx := 0
+			var arg3 []ASTToken
+			for k := i + 2; k < len(toks) && depth > 0; k++ {
+				if toks[k].Raw == "(" {
+					depth++
+				} else if toks[k].Raw == ")" {
+					depth--
+					if depth == 0 {
+						break
+					}
+				} else if toks[k].Raw == "," && depth == 1 {
+					argIdx++
+					continue
+				}
+				if argIdx == 2 && depth == 1 {
+					arg3 = append(arg3, toks[k])
+				}
+			}
+			if len(arg3) == 1 {
+				v := strings.TrimSpace(unquotePGStringLiteral(arg3[0].Raw))
+				if strings.EqualFold(v, "false") || strings.EqualFold(v, "f") || v == "0" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func analyzeCopyStmt(ast *SQLStmtAST, toks []ASTToken) {

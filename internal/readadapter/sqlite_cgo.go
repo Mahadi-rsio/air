@@ -141,7 +141,7 @@ type cachedSQLiteStmt struct {
 
 // SQLiteConn wraps a single native *C.sqlite3 connection with optional read-only authorizer enforcement.
 type SQLiteConn struct {
-	mu         sync.Mutex
+	mu         chan struct{}
 	cancelMu   sync.Mutex
 	db         *C.sqlite3
 	roFlag     *C.int
@@ -153,6 +153,41 @@ type SQLiteConn struct {
 	stmtCache      map[stmtCacheKey]*list.Element
 	stmtCacheHits  atomic.Uint64
 	stmtCacheMiss  atomic.Uint64
+}
+
+func (c *SQLiteConn) lockWithContext(ctx context.Context) error {
+	if c.mu == nil {
+		return nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		select {
+		case c.mu <- struct{}{}:
+			if err := ctx.Err(); err != nil {
+				<-c.mu
+				return err
+			}
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	c.mu <- struct{}{}
+	return nil
+}
+
+func (c *SQLiteConn) lockUninterruptible() {
+	if c.mu != nil {
+		c.mu <- struct{}{}
+	}
+}
+
+func (c *SQLiteConn) unlock() {
+	if c.mu != nil {
+		<-c.mu
+	}
 }
 
 // OpenSQLiteConn opens a SQLite database at path. If readOnly is true, the database
@@ -187,6 +222,7 @@ func OpenSQLiteConn(path string, readOnly bool, cacheKB int) (*SQLiteConn, error
 	*cancelPtr = 0
 
 	conn := &SQLiteConn{
+		mu:         make(chan struct{}, 1),
 		db:         db,
 		roFlag:     roPtr,
 		cancelFlag: cancelPtr,
@@ -221,8 +257,8 @@ func OpenSQLiteConn(path string, readOnly bool, cacheKB int) (*SQLiteConn, error
 
 // SetReadOnlyAuthorizer toggles the C-level read-only authorizer on this connection.
 func (c *SQLiteConn) SetReadOnlyAuthorizer(enabled bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.lockUninterruptible()
+	defer c.unlock()
 	if c.db == nil || c.roFlag == nil {
 		return
 	}
@@ -235,10 +271,119 @@ func (c *SQLiteConn) SetReadOnlyAuthorizer(enabled bool) {
 	}
 }
 
+// RefreshNativeCatalogConn acquires c.mu once, clears the compiled statement
+// cache, temporarily disables the C-level read-only authorizer, runs fn with
+// a non-locking raw SQL executor and table registrar, and always re-enables
+// the read-only authorizer before releasing c.mu.
+func (c *SQLiteConn) RefreshNativeCatalogConn(
+	fn func(
+		execRaw func(string) error,
+		registerTable func(tenantID, generation string, tbl DiscoveredTable, adapter *Adapter, clog *CLOGResolver, optimizer *QueryOptimizer, adaptive *AdaptiveTracker) (uint64, error),
+	) error,
+) error {
+	c.lockUninterruptible()
+	defer c.unlock()
+	if c.db == nil {
+		return fmt.Errorf("sqlite connection closed")
+	}
+	c.clearStmtCacheLocked()
+	if c.roFlag != nil {
+		*c.roFlag = 0
+		C.sqlite3_set_authorizer(c.db, nil, nil)
+		defer func() {
+			if c.db != nil && c.roFlag != nil {
+				*c.roFlag = 1
+				C.air_install_ro_authorizer(c.db, c.roFlag)
+			}
+		}()
+	}
+	registerTable := func(
+		tenantID, generation string,
+		tbl DiscoveredTable,
+		adapter *Adapter,
+		clog *CLOGResolver,
+		optimizer *QueryOptimizer,
+		adaptive *AdaptiveTracker,
+	) (uint64, error) {
+		return c.registerNativeTableLocked(tenantID, generation, tbl, adapter, clog, optimizer, adaptive)
+	}
+	return fn(c.execRaw, registerTable)
+}
+
+func (c *SQLiteConn) registerNativeTableLocked(
+	tenantID, generation string,
+	tbl DiscoveredTable,
+	adapter *Adapter,
+	clog *CLOGResolver,
+	optimizer *QueryOptimizer,
+	adaptive *AdaptiveTracker,
+) (uint64, error) {
+	allCols := make([]ColumnType, len(tbl.Columns))
+	missingCols := make([]MissingColumnValue, len(tbl.Columns))
+	var visibleIdx []int
+	for i, col := range tbl.Columns {
+		allCols[i] = col.ColType
+		if col.HasMissing {
+			missingCols[i] = MissingColumnValue{
+				HasMissing:  true,
+				Unsupported: col.UnsupportedMissing,
+				Val:         col.MissingVal,
+			}
+		}
+		if !col.IsDropped {
+			visibleIdx = append(visibleIdx, i)
+		}
+	}
+	if len(visibleIdx) == 0 {
+		return 0, fmt.Errorf("readadapter: table %q has no visible columns", tbl.Name)
+	}
+	var enumCols []map[uint32]string
+	for i, col := range tbl.Columns {
+		if len(col.EnumLabels) > 0 {
+			if enumCols == nil {
+				enumCols = make([]map[uint32]string, len(tbl.Columns))
+			}
+			enumCols[i] = col.EnumLabels
+		}
+	}
+	if optimizer == nil {
+		optimizer = NewQueryOptimizer(DefaultCostModelConfig(), nil, adaptive, nil)
+	}
+
+	id := vtabNextID.Add(1)
+	spec := &pgVTabSpec{
+		ID:          id,
+		db:          unsafe.Pointer(c.db),
+		TenantID:    tenantID,
+		Generation:  generation,
+		Table:       tbl,
+		AllCols:     allCols,
+		MissingCols: missingCols,
+		EnumCols:    enumCols,
+		VisibleIdx:  visibleIdx,
+		IndexPlans:  buildTableIndexPlans(tbl, allCols, visibleIdx),
+		Adapter:     adapter,
+		CLOG:        clog,
+		Optimizer:   optimizer,
+		Adaptive:    adaptive,
+	}
+	vtabMu.Lock()
+	vtabMap[id] = spec
+	vtabMu.Unlock()
+
+	quotedName := quoteSQLiteIdent(tbl.Name)
+	ddl := fmt.Sprintf("DROP TABLE IF EXISTS %s; CREATE VIRTUAL TABLE %s USING air_pg(%d);", quotedName, quotedName, id)
+	if err := c.execRaw(ddl); err != nil {
+		UnregisterNativeTable(id)
+		return 0, fmt.Errorf("register native virtual table %s: %w", tbl.Name, err)
+	}
+	return id, nil
+}
+
 // InvalidatePreparedStmts finalizes all cached compiled sqlite3_stmt handles on this connection.
 func (c *SQLiteConn) InvalidatePreparedStmts() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.lockUninterruptible()
+	defer c.unlock()
 	c.clearStmtCacheLocked()
 }
 
@@ -267,8 +412,8 @@ func (c *SQLiteConn) StmtCacheStats() (hits, misses uint64) {
 
 // Close closes the underlying SQLite connection and frees C resources.
 func (c *SQLiteConn) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.lockUninterruptible()
+	defer c.unlock()
 	c.cancelMu.Lock()
 	defer c.cancelMu.Unlock()
 	c.clearStmtCacheLocked()
@@ -307,8 +452,8 @@ func (c *SQLiteConn) execRaw(sql string) error {
 
 // Exec runs one or more non-returning SQL statements (used internally for sync/setup).
 func (c *SQLiteConn) Exec(sql string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.lockUninterruptible()
+	defer c.unlock()
 	if c.db == nil {
 		return fmt.Errorf("sqlite connection closed")
 	}
@@ -481,8 +626,10 @@ func (c *SQLiteConn) queryStreamInternal(
 		return nil, nil, err
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	if err := c.lockWithContext(ctx); err != nil {
+		return nil, nil, err
+	}
+	defer c.unlock()
 	if c.db == nil {
 		return nil, nil, fmt.Errorf("sqlite connection closed")
 	}
@@ -668,11 +815,11 @@ func (c *SQLiteConn) queryStreamInternal(
 		res.Rows = make([][]SQLiteValue, 0, batchSize)
 	}
 	defer func() {
-		if budget != nil && batchBytes > 0 {
-			budget.ReleaseBytes(batchBytes)
-			batchBytes = 0
-		}
 		if streaming {
+			if budget != nil && batchBytes > 0 {
+				budget.ReleaseBytes(batchBytes)
+				batchBytes = 0
+			}
 			res.Rows = nil
 		}
 	}()
@@ -823,8 +970,18 @@ func (c *SQLiteConn) queryStreamInternal(
 
 // DescribeColumns prepares a SQL statement without stepping it and returns its result column metadata.
 func (c *SQLiteConn) DescribeColumns(sql string) ([]SQLiteColumn, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	return c.DescribeColumnsWithContext(context.Background(), sql)
+}
+
+// DescribeColumnsWithContext prepares a SQL statement under ctx without stepping it and returns its result column metadata.
+func (c *SQLiteConn) DescribeColumnsWithContext(ctx context.Context, sql string) ([]SQLiteColumn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := c.lockWithContext(ctx); err != nil {
+		return nil, err
+	}
+	defer c.unlock()
 	if c.db == nil {
 		return nil, fmt.Errorf("sqlite connection closed")
 	}
@@ -882,4 +1039,10 @@ func SQLiteMemoryUsed() int64 {
 // SQLiteMemoryHighwater returns the peak C heap bytes allocated by SQLite.
 func SQLiteMemoryHighwater() int64 {
 	return int64(C.sqlite3_memory_highwater(0))
+}
+
+// SetSQLiteSoftHeapLimit configures SQLite's global soft heap limit in bytes
+// and returns the previous limit.
+func SetSQLiteSoftHeapLimit(bytes int64) int64 {
+	return int64(C.sqlite3_soft_heap_limit64(C.sqlite3_int64(bytes)))
 }

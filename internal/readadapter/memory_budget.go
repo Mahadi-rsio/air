@@ -105,6 +105,7 @@ func NewMemoryManager(cfg MemoryManagerConfig) *MemoryManager {
 	if cfg.DefaultQueryLimitBytes <= 0 {
 		cfg.DefaultQueryLimitBytes = defaultQueryExecMemoryBytes
 	}
+	SetSQLiteSoftHeapLimit(cfg.GlobalLimitBytes)
 	return &MemoryManager{
 		globalLimit:        cfg.GlobalLimitBytes,
 		defaultTenantLimit: cfg.DefaultTenantLimitBytes,
@@ -193,6 +194,22 @@ func (m *MemoryManager) TenantUsed(tenantID string) int64 {
 		return 0
 	}
 	return c.Load()
+}
+
+// ReleaseTenant removes zeroed per-tenant tracking entries when no custom
+// tenant limit override is configured.
+func (m *MemoryManager) ReleaseTenant(tenantID string) {
+	if m == nil || tenantID == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, hasLimit := m.tenantLimits[tenantID]; hasLimit {
+		return
+	}
+	if c, ok := m.tenantUsed[tenantID]; ok && c != nil && c.Load() == 0 {
+		delete(m.tenantUsed, tenantID)
+	}
 }
 
 // Stats returns current MemoryManagerStats including SQLite C heap accounting.

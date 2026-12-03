@@ -77,9 +77,18 @@ func parseReadWatermark(raw string) (ReadWatermarkRequirement, error) {
 	if s == "" || strings.EqualFold(s, "off") || s == "0" {
 		return ReadWatermarkRequirement{}, nil
 	}
-	if at := strings.LastIndexByte(s, '@'); at >= 0 {
-		gen := strings.TrimSpace(s[:at])
-		lsnStr := strings.TrimSpace(s[at+1:])
+	sep := strings.LastIndexByte(s, '@')
+	if sep < 0 {
+		if colon := strings.LastIndexByte(s, ':'); colon >= 0 {
+			slash := strings.IndexByte(s, '/')
+			if slash < 0 || colon < slash {
+				sep = colon
+			}
+		}
+	}
+	if sep >= 0 {
+		gen := strings.TrimSpace(s[:sep])
+		lsnStr := strings.TrimSpace(s[sep+1:])
 		var lsn uint64
 		if lsnStr != "" && lsnStr != "0" {
 			lsn = ParsePGLSN(lsnStr)

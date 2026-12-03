@@ -449,49 +449,69 @@ func (x *ReadEngineListTenantsResponse) GetTenantIds() []string {
 	return nil
 }
 
+type TenantLSNUpdate struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	TenantId        string                 `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	Lsn             uint64                 `protobuf:"varint,2,opt,name=lsn,proto3" json:"lsn,omitempty"`
+	TimestampUnixNs int64                  `protobuf:"varint,3,opt,name=timestamp_unix_ns,json=timestampUnixNs,proto3" json:"timestamp_unix_ns,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *TenantLSNUpdate) Reset() {
+	*x = TenantLSNUpdate{}
+	mi := &file_readengine_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TenantLSNUpdate) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TenantLSNUpdate) ProtoMessage() {}
+
+func (x *TenantLSNUpdate) ProtoReflect() protoreflect.Message {
+	mi := &file_readengine_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TenantLSNUpdate.ProtoReflect.Descriptor instead.
+func (*TenantLSNUpdate) Descriptor() ([]byte, []int) {
+	return file_readengine_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *TenantLSNUpdate) GetTenantId() string {
+	if x != nil {
+		return x.TenantId
+	}
+	return ""
+}
+
+func (x *TenantLSNUpdate) GetLsn() uint64 {
+	if x != nil {
+		return x.Lsn
+	}
+	return 0
+}
+
+func (x *TenantLSNUpdate) GetTimestampUnixNs() int64 {
+	if x != nil {
+		return x.TimestampUnixNs
+	}
+	return 0
+}
+
 var File_readengine_proto protoreflect.FileDescriptor
 
-const file_readengine_proto_rawDesc = "" +
-	"\n" +
-	"\x10readengine.proto\x12\x11air.readengine.v1\"\x11\n" +
-	"\x0fReadEngineEmpty\"\xfa\x01\n" +
-	"\x18ReadEngineHealthResponse\x12\x16\n" +
-	"\x06status\x18\x01 \x01(\tR\x06status\x12\x18\n" +
-	"\aservice\x18\x02 \x01(\tR\aservice\x12\x14\n" +
-	"\x05state\x18\x03 \x01(\tR\x05state\x12\x12\n" +
-	"\x04host\x18\x04 \x01(\tR\x04host\x12\x17\n" +
-	"\apg_port\x18\x05 \x01(\x05R\x06pgPort\x12\x19\n" +
-	"\bsock_dir\x18\x06 \x01(\tR\asockDir\x12'\n" +
-	"\x0fqueries_allowed\x18\a \x01(\x04R\x0equeriesAllowed\x12%\n" +
-	"\x0ewrites_blocked\x18\b \x01(\x04R\rwritesBlocked\"6\n" +
-	"\x17ReadEngineTenantRequest\x12\x1b\n" +
-	"\ttenant_id\x18\x01 \x01(\tR\btenantId\"\xb2\x01\n" +
-	"\x1dReadEngineTenantRouteResponse\x12\x1b\n" +
-	"\ttenant_id\x18\x01 \x01(\tR\btenantId\x12\x16\n" +
-	"\x06engine\x18\x02 \x01(\tR\x06engine\x12\x12\n" +
-	"\x04host\x18\x03 \x01(\tR\x04host\x12\x17\n" +
-	"\apg_port\x18\x04 \x01(\x05R\x06pgPort\x12\x19\n" +
-	"\bsock_dir\x18\x05 \x01(\tR\asockDir\x12\x14\n" +
-	"\x05state\x18\x06 \x01(\tR\x05state\"\x7f\n" +
-	"\x11SyncTenantRequest\x12\x1b\n" +
-	"\ttenant_id\x18\x01 \x01(\tR\btenantId\x12\x10\n" +
-	"\x03sql\x18\x02 \x01(\tR\x03sql\x12\x10\n" +
-	"\x03lsn\x18\x03 \x01(\tR\x03lsn\x12)\n" +
-	"\x10primary_conninfo\x18\x04 \x01(\tR\x0fprimaryConninfo\"O\n" +
-	"\x18ReadEngineStatusResponse\x12\x1b\n" +
-	"\ttenant_id\x18\x01 \x01(\tR\btenantId\x12\x16\n" +
-	"\x06status\x18\x02 \x01(\tR\x06status\">\n" +
-	"\x1dReadEngineListTenantsResponse\x12\x1d\n" +
-	"\n" +
-	"tenant_ids\x18\x01 \x03(\tR\ttenantIds2\xfb\x04\n" +
-	"\x11ReadEngineService\x12Y\n" +
-	"\x06Health\x12\".air.readengine.v1.ReadEngineEmpty\x1a+.air.readengine.v1.ReadEngineHealthResponse\x12l\n" +
-	"\fEnsureTenant\x12*.air.readengine.v1.ReadEngineTenantRequest\x1a0.air.readengine.v1.ReadEngineTenantRouteResponse\x12n\n" +
-	"\x0eGetTenantRoute\x12*.air.readengine.v1.ReadEngineTenantRequest\x1a0.air.readengine.v1.ReadEngineTenantRouteResponse\x12g\n" +
-	"\fDeleteTenant\x12*.air.readengine.v1.ReadEngineTenantRequest\x1a+.air.readengine.v1.ReadEngineStatusResponse\x12c\n" +
-	"\vListTenants\x12\".air.readengine.v1.ReadEngineEmpty\x1a0.air.readengine.v1.ReadEngineListTenantsResponse\x12_\n" +
-	"\n" +
-	"SyncTenant\x12$.air.readengine.v1.SyncTenantRequest\x1a+.air.readengine.v1.ReadEngineStatusResponseB+Z)github.com/Mahadi-rsio/air/internal/pb;pbb\x06proto3"
+const file_readengine_proto_rawDesc = "\n\x10readengine.proto\x12\x11air.readengine.v1\"\x11\n\x0fReadEngineEmpty\"\xfa\x01\n\x18ReadEngineHealthResponse\x12\x16\n\x06status\x18\x01 \x01(\tR\x06status\x12\x18\n\aservice\x18\x02 \x01(\tR\aservice\x12\x14\n\x05state\x18\x03 \x01(\tR\x05state\x12\x12\n\x04host\x18\x04 \x01(\tR\x04host\x12\x17\n\apg_port\x18\x05 \x01(\x05R\x06pgPort\x12\x19\n\bsock_dir\x18\x06 \x01(\tR\asockDir\x12'\n\x0fqueries_allowed\x18\a \x01(\x04R\x0equeriesAllowed\x12%\n\x0ewrites_blocked\x18\b \x01(\x04R\rwritesBlocked\"6\n\x17ReadEngineTenantRequest\x12\x1b\n\ttenant_id\x18\x01 \x01(\tR\btenantId\"\xb2\x01\n\x1dReadEngineTenantRouteResponse\x12\x1b\n\ttenant_id\x18\x01 \x01(\tR\btenantId\x12\x16\n\x06engine\x18\x02 \x01(\tR\x06engine\x12\x12\n\x04host\x18\x03 \x01(\tR\x04host\x12\x17\n\apg_port\x18\x04 \x01(\x05R\x06pgPort\x12\x19\n\bsock_dir\x18\x05 \x01(\tR\asockDir\x12\x14\n\x05state\x18\x06 \x01(\tR\x05state\"\x7f\n\x11SyncTenantRequest\x12\x1b\n\ttenant_id\x18\x01 \x01(\tR\btenantId\x12\x10\n\x03sql\x18\x02 \x01(\tR\x03sql\x12\x10\n\x03lsn\x18\x03 \x01(\tR\x03lsn\x12)\n\x10primary_conninfo\x18\x04 \x01(\tR\x0fprimaryConninfo\"O\n\x18ReadEngineStatusResponse\x12\x1b\n\ttenant_id\x18\x01 \x01(\tR\btenantId\x12\x16\n\x06status\x18\x02 \x01(\tR\x06status\">\n\x1dReadEngineListTenantsResponse\x12\x1d\n\ntenant_ids\x18\x01 \x03(\tR\ttenantIds\"l\n\x0fTenantLSNUpdate\x12\x1b\n\ttenant_id\x18\x01 \x01(\tR\btenantId\x12\x10\n\x03lsn\x18\x02 \x01(\x04R\x03lsn\x12*\n\x11timestamp_unix_ns\x18\x03 \x01(\x03R\x0ftimestampUnixNs2\xd8\x05\n\x11ReadEngineService\x12Y\n\x06Health\x12\".air.readengine.v1.ReadEngineEmpty\x1a+.air.readengine.v1.ReadEngineHealthResponse\x12l\n\fEnsureTenant\x12*.air.readengine.v1.ReadEngineTenantRequest\x1a0.air.readengine.v1.ReadEngineTenantRouteResponse\x12n\n\x0eGetTenantRoute\x12*.air.readengine.v1.ReadEngineTenantRequest\x1a0.air.readengine.v1.ReadEngineTenantRouteResponse\x12g\n\fDeleteTenant\x12*.air.readengine.v1.ReadEngineTenantRequest\x1a+.air.readengine.v1.ReadEngineStatusResponse\x12c\n\vListTenants\x12\".air.readengine.v1.ReadEngineEmpty\x1a0.air.readengine.v1.ReadEngineListTenantsResponse\x12_\n\nSyncTenant\x12$.air.readengine.v1.SyncTenantRequest\x1a+.air.readengine.v1.ReadEngineStatusResponse\x12[\n\x0fWatchTenantLSNs\x12\".air.readengine.v1.ReadEngineEmpty\x1a\".air.readengine.v1.TenantLSNUpdate0\x01B+Z)github.com/Mahadi-rsio/air/internal/pb;pbb\x06proto3"
 
 var (
 	file_readengine_proto_rawDescOnce sync.Once
@@ -505,7 +525,7 @@ func file_readengine_proto_rawDescGZIP() []byte {
 	return file_readengine_proto_rawDescData
 }
 
-var file_readengine_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_readengine_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
 var file_readengine_proto_goTypes = []any{
 	(*ReadEngineEmpty)(nil),               // 0: air.readengine.v1.ReadEngineEmpty
 	(*ReadEngineHealthResponse)(nil),      // 1: air.readengine.v1.ReadEngineHealthResponse
@@ -514,6 +534,7 @@ var file_readengine_proto_goTypes = []any{
 	(*SyncTenantRequest)(nil),             // 4: air.readengine.v1.SyncTenantRequest
 	(*ReadEngineStatusResponse)(nil),      // 5: air.readengine.v1.ReadEngineStatusResponse
 	(*ReadEngineListTenantsResponse)(nil), // 6: air.readengine.v1.ReadEngineListTenantsResponse
+	(*TenantLSNUpdate)(nil),               // 7: air.readengine.v1.TenantLSNUpdate
 }
 var file_readengine_proto_depIdxs = []int32{
 	0, // 0: air.readengine.v1.ReadEngineService.Health:input_type -> air.readengine.v1.ReadEngineEmpty
@@ -522,14 +543,16 @@ var file_readengine_proto_depIdxs = []int32{
 	2, // 3: air.readengine.v1.ReadEngineService.DeleteTenant:input_type -> air.readengine.v1.ReadEngineTenantRequest
 	0, // 4: air.readengine.v1.ReadEngineService.ListTenants:input_type -> air.readengine.v1.ReadEngineEmpty
 	4, // 5: air.readengine.v1.ReadEngineService.SyncTenant:input_type -> air.readengine.v1.SyncTenantRequest
-	1, // 6: air.readengine.v1.ReadEngineService.Health:output_type -> air.readengine.v1.ReadEngineHealthResponse
-	3, // 7: air.readengine.v1.ReadEngineService.EnsureTenant:output_type -> air.readengine.v1.ReadEngineTenantRouteResponse
-	3, // 8: air.readengine.v1.ReadEngineService.GetTenantRoute:output_type -> air.readengine.v1.ReadEngineTenantRouteResponse
-	5, // 9: air.readengine.v1.ReadEngineService.DeleteTenant:output_type -> air.readengine.v1.ReadEngineStatusResponse
-	6, // 10: air.readengine.v1.ReadEngineService.ListTenants:output_type -> air.readengine.v1.ReadEngineListTenantsResponse
-	5, // 11: air.readengine.v1.ReadEngineService.SyncTenant:output_type -> air.readengine.v1.ReadEngineStatusResponse
-	6, // [6:12] is the sub-list for method output_type
-	0, // [0:6] is the sub-list for method input_type
+	0, // 6: air.readengine.v1.ReadEngineService.WatchTenantLSNs:input_type -> air.readengine.v1.ReadEngineEmpty
+	1, // 7: air.readengine.v1.ReadEngineService.Health:output_type -> air.readengine.v1.ReadEngineHealthResponse
+	3, // 8: air.readengine.v1.ReadEngineService.EnsureTenant:output_type -> air.readengine.v1.ReadEngineTenantRouteResponse
+	3, // 9: air.readengine.v1.ReadEngineService.GetTenantRoute:output_type -> air.readengine.v1.ReadEngineTenantRouteResponse
+	5, // 10: air.readengine.v1.ReadEngineService.DeleteTenant:output_type -> air.readengine.v1.ReadEngineStatusResponse
+	6, // 11: air.readengine.v1.ReadEngineService.ListTenants:output_type -> air.readengine.v1.ReadEngineListTenantsResponse
+	5, // 12: air.readengine.v1.ReadEngineService.SyncTenant:output_type -> air.readengine.v1.ReadEngineStatusResponse
+	7, // 13: air.readengine.v1.ReadEngineService.WatchTenantLSNs:output_type -> air.readengine.v1.TenantLSNUpdate
+	7, // [7:14] is the sub-list for method output_type
+	0, // [0:7] is the sub-list for method input_type
 	0, // [0:0] is the sub-list for extension type_name
 	0, // [0:0] is the sub-list for extension extendee
 	0, // [0:0] is the sub-list for field type_name
@@ -546,7 +569,7 @@ func file_readengine_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_readengine_proto_rawDesc), len(file_readengine_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   7,
+			NumMessages:   8,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

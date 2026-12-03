@@ -11,12 +11,97 @@ import (
 	"log"
 	"net"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
+
+func unquotePGStringLiteral(raw string) string {
+	if len(raw) >= 2 && (raw[0] == 'E' || raw[0] == 'e' || raw[0] == 'B' || raw[0] == 'b' || raw[0] == 'X' || raw[0] == 'x' || raw[0] == 'N' || raw[0] == 'n') && raw[1] == '\'' {
+		raw = raw[1:]
+	}
+	if len(raw) >= 2 && raw[0] == '\'' && raw[len(raw)-1] == '\'' {
+		inner := raw[1 : len(raw)-1]
+		return strings.ReplaceAll(inner, "''", "'")
+	}
+	if len(raw) >= 4 && raw[0] == '$' {
+		if endTag := strings.IndexByte(raw[1:], '$'); endTag >= 0 {
+			tagLen := endTag + 2
+			if len(raw) >= 2*tagLen && raw[:tagLen] == raw[len(raw)-tagLen:] {
+				return raw[tagLen : len(raw)-tagLen]
+			}
+		}
+	}
+	return raw
+}
+
+func isReservedReadWatermarkMutation(sql string) bool {
+	if strings.TrimSpace(sql) == "" {
+		return false
+	}
+	for _, toks := range LexPostgreSQL(sql) {
+		for i := 0; i < len(toks); i++ {
+			t := toks[i]
+			if t.Kind != TokWord {
+				continue
+			}
+			if t.Upper == "SET" || t.Upper == "RESET" {
+				j := i + 1
+				if j < len(toks) && toks[j].Kind == TokWord && (toks[j].Upper == "SESSION" || toks[j].Upper == "LOCAL") {
+					j++
+				}
+				if j < len(toks) && toks[j].Kind == TokWord && toks[j].Upper == "AIR.READ_WATERMARK" {
+					return true
+				}
+				if j+2 < len(toks) &&
+					toks[j].Kind == TokWord && toks[j].Upper == "AIR" &&
+					toks[j+1].Kind == TokPunct && toks[j+1].Raw == "." &&
+					toks[j+2].Kind == TokWord && toks[j+2].Upper == "READ_WATERMARK" {
+					return true
+				}
+			} else if t.Upper == "SET_CONFIG" {
+				if i+1 < len(toks) && toks[i+1].Kind == TokPunct && toks[i+1].Raw == "(" {
+					depth := 1
+					for k := i + 2; k < len(toks) && depth > 0; k++ {
+						if toks[k].Kind == TokPunct {
+							if toks[k].Raw == "(" {
+								depth++
+							} else if toks[k].Raw == ")" {
+								depth--
+								if depth == 0 {
+									break
+								}
+							} else if toks[k].Raw == "," && depth == 1 {
+								break
+							}
+						}
+						if toks[k].Kind == TokString && strings.EqualFold(unquotePGStringLiteral(toks[k].Raw), "air.read_watermark") {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isDiscardOrResetSQL(sql string) bool {
+	for _, toks := range LexPostgreSQL(sql) {
+		if len(toks) == 0 {
+			continue
+		}
+		if toks[0].Kind == TokWord && (toks[0].Upper == "DISCARD" || toks[0].Upper == "RESET") {
+			return true
+		}
+	}
+	return false
+}
 
 // PreparedDef holds metadata for a client-prepared statement (SQL PREPARE or Extended Query Parse),
 // mapped from the client-local name to a globally unique backend statement name.
@@ -36,15 +121,28 @@ type BackendConn struct {
 	BackendSecret uint32
 	LastClientID  uint64
 	LastUsed      time.Time
-	PreparedStmts map[string]struct{}
+	PreparedStmts *PreparedStmtLRU
 	ReadWatermark string
+	NeedsReset    bool
+
+	closed    atomic.Bool
+	closeOnce sync.Once
+}
+
+func (b *BackendConn) isClosed() bool {
+	return b == nil || b.closed.Load()
 }
 
 func (b *BackendConn) Close() {
-	if b.Conn != nil {
-		_ = b.Conn.Close()
-		b.Conn = nil
+	if b == nil {
+		return
 	}
+	b.closeOnce.Do(func() {
+		b.closed.Store(true)
+		if b.Conn != nil {
+			_ = b.Conn.Close()
+		}
+	})
 }
 
 func dialBackendSocket(host, sockDir string, port int) (net.Conn, error) {
@@ -96,6 +194,48 @@ func dialReadEngineTLS(ctx context.Context, conn net.Conn, host string, cfg *tls
 	return secure, nil
 }
 
+func dialPGBackendTLS(ctx context.Context, conn net.Conn, host string, cfg *tls.Config) (net.Conn, error) {
+	if cfg == nil || conn.RemoteAddr().Network() == "unix" {
+		return conn, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var sslReq [8]byte
+	binary.BigEndian.PutUint32(sslReq[0:4], 8)
+	binary.BigEndian.PutUint32(sslReq[4:8], SSLRequestCode)
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write(sslReq[:]); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("pg backend SSLRequest write: %w", err)
+	}
+	var resp [1]byte
+	if _, err := io.ReadFull(conn, resp[:]); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("pg backend SSLRequest read: %w", err)
+	}
+	if resp[0] != 'S' {
+		_ = conn.Close()
+		return nil, fmt.Errorf("pg backend refused TLS upgrade (got %q)", resp[0])
+	}
+	_ = conn.SetDeadline(time.Time{})
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	clientCfg := cfg.Clone()
+	if clientCfg.ServerName == "" {
+		clientCfg.ServerName = host
+	}
+	secure := tls.Client(conn, clientCfg)
+	handshakeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := secure.HandshakeContext(handshakeCtx); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("pg backend TLS handshake: %w", err)
+	}
+	return secure, nil
+}
+
 type WakeFn func() (TenantRoute, error)
 
 type relayStats struct {
@@ -117,14 +257,22 @@ type clientSessionState struct {
 	queryMu           sync.Mutex
 	queryCancel       context.CancelFunc
 	sessionVars         map[string]string
+	pendingSessionVars  map[string]string
+	pendingResetAll     bool
+	pendingResetKeys    map[string]struct{}
+	txWritePermit       *WritePermit
 	clientStmts         map[string]PreparedDef
 	clientPortals       map[string]string
 	currentBackend      *BackendConn
 	txStatus            byte
+	txStatusAtomic      atomic.Uint32
 	inTxCounted         bool
 	txStartedAt         time.Time
 	sessionPinned       bool
 	backendInFlight     bool
+	backendInFlightAtom atomic.Bool
+	extInFlight         bool
+	extErrored          bool
 	sessionWriteLSN     uint64
 	sessionDirtyWrite   bool
 	txHasDDL            bool
@@ -133,6 +281,92 @@ type clientSessionState struct {
 	bufTracker          *SessionBufferTracker
 	touchActivity       func()
 	queryCPUStartUs     uint64
+}
+
+func (st *clientSessionState) setTxStatus(s byte) {
+	st.txStatus = s
+	st.txStatusAtomic.Store(uint32(s))
+}
+
+func (st *clientSessionState) getTxStatus() byte {
+	if v := st.txStatusAtomic.Load(); v != 0 {
+		return byte(v)
+	}
+	return st.txStatus
+}
+
+func (st *clientSessionState) setBackendInFlight(v bool) {
+	st.backendInFlight = v
+	st.backendInFlightAtom.Store(v)
+}
+
+func (st *clientSessionState) isBackendInFlight() bool {
+	return st.backendInFlightAtom.Load()
+}
+
+func (st *clientSessionState) applySessionVar(key, val string) {
+	if st.txStatus == 'T' {
+		if st.pendingResetKeys != nil {
+			delete(st.pendingResetKeys, key)
+		}
+		if st.pendingSessionVars == nil {
+			st.pendingSessionVars = make(map[string]string)
+		}
+		st.pendingSessionVars[key] = val
+		return
+	}
+	if st.txStatus == 'I' {
+		st.sessionVars[key] = val
+	}
+}
+
+func (st *clientSessionState) applySessionReset(key string) {
+	if strings.EqualFold(key, "ALL") {
+		if st.txStatus == 'T' {
+			st.pendingResetAll = true
+			clear(st.pendingSessionVars)
+			clear(st.pendingResetKeys)
+			return
+		}
+		if st.txStatus == 'I' {
+			clear(st.sessionVars)
+		}
+		return
+	}
+	if st.txStatus == 'T' {
+		delete(st.pendingSessionVars, key)
+		if st.pendingResetKeys == nil {
+			st.pendingResetKeys = make(map[string]struct{})
+		}
+		st.pendingResetKeys[key] = struct{}{}
+		return
+	}
+	if st.txStatus == 'I' {
+		delete(st.sessionVars, key)
+	}
+}
+
+func (st *clientSessionState) finalizeTxSessionVars(hadErr, sawRollbackTag bool) {
+	if st.txStatus == 'E' || hadErr || sawRollbackTag {
+		st.pendingResetAll = false
+		clear(st.pendingSessionVars)
+		clear(st.pendingResetKeys)
+		return
+	}
+	if st.txStatus == 'I' {
+		if st.pendingResetAll {
+			clear(st.sessionVars)
+			st.pendingResetAll = false
+		}
+		for k := range st.pendingResetKeys {
+			delete(st.sessionVars, k)
+		}
+		clear(st.pendingResetKeys)
+		for k, v := range st.pendingSessionVars {
+			st.sessionVars[k] = v
+		}
+		clear(st.pendingSessionVars)
+	}
 }
 
 func (st *clientSessionState) beginQueryContext() (context.Context, func()) {
@@ -201,13 +435,26 @@ type TenantPool struct {
 	semCond        *sync.Cond
 	activeBackends int
 
+	maxReadBackends    int
+	readSemMu          sync.Mutex
+	readSemCond        *sync.Cond
+	activeReadBackends int
+
+	wakeGroup          singleflight.Group
+	backendTLS         *tls.Config
+	authMethod         string
+	extQueryTimeoutDur atomic.Int64
+
 	stmtSeq                 atomic.Uint64
 	clientSeq               atomic.Uint64
 	pinnedClients           atomic.Int64
+	pinMu                   sync.Mutex
+	pinnedSessions          map[uint64]*clientSessionState
 	activeTxCount           atomic.Int64
 	draining                atomic.Bool
 	manager                 *PoolManager
 	readEngineLSN           atomic.Uint64
+	readEngineLSNUpdatedAt  atomic.Int64
 	readEngineHealthy       atomic.Bool
 	readConsecFails         atomic.Int32
 	readBreakerOpenUntil    atomic.Int64
@@ -230,6 +477,7 @@ func NewTenantPool(tenantID, host, sockDir string, port int, appPassword string,
 	p := &TenantPool{
 		tenantID:           tenantID,
 		maxBackends:        maxBackends,
+		maxReadBackends:    maxBackends,
 		poolCtx:            poolCtx,
 		poolCancel:         poolCancel,
 		host:               host,
@@ -238,13 +486,69 @@ func NewTenantPool(tenantID, host, sockDir string, port int, appPassword string,
 		appPassword:        appPassword,
 		sessionBufMaxBytes: 8 * 1024 * 1024,
 		sessionBufMaxMsgs:  4096,
+		pinnedSessions:     make(map[uint64]*clientSessionState),
 		watermark:          newTenantWatermarkTracker(""),
 	}
 	p.idleTimeoutSec.Store(int64(idleTimeoutSec))
+	p.extQueryTimeoutDur.Store(int64(5 * time.Second))
 	p.readEngineHealthy.Store(true)
 	p.singleGatewayWriteOwner.Store(true)
 	p.semCond = sync.NewCond(&p.semMu)
+	p.readSemCond = sync.NewCond(&p.readSemMu)
 	return p
+}
+
+// SetAuthMethod configures client authentication ("scram-sha-256" or "cleartext").
+func (p *TenantPool) SetAuthMethod(method string) {
+	p.mu.Lock()
+	p.authMethod = strings.ToLower(strings.TrimSpace(method))
+	p.mu.Unlock()
+}
+
+func (p *TenantPool) getAuthMethod() string {
+	p.mu.Lock()
+	m := p.authMethod
+	p.mu.Unlock()
+	return m
+}
+
+// SetBackendTLS configures TLS/mTLS for gateway-to-PG17 backend connections.
+func (p *TenantPool) SetBackendTLS(cfg *tls.Config) {
+	p.mu.Lock()
+	p.backendTLS = cfg
+	p.mu.Unlock()
+}
+
+func (p *TenantPool) getBackendTLS() *tls.Config {
+	p.mu.Lock()
+	cfg := p.backendTLS
+	p.mu.Unlock()
+	return cfg
+}
+
+// SetMaxReadBackends configures the concurrent Read Engine backend semaphore limit.
+func (p *TenantPool) SetMaxReadBackends(n int) {
+	if n <= 0 {
+		return
+	}
+	p.readSemMu.Lock()
+	p.maxReadBackends = n
+	p.readSemCond.Broadcast()
+	p.readSemMu.Unlock()
+}
+
+// SetExtQueryTimeout configures the extended-query batch execution timeout (default 5s).
+func (p *TenantPool) SetExtQueryTimeout(d time.Duration) {
+	if d > 0 {
+		p.extQueryTimeoutDur.Store(int64(d))
+	}
+}
+
+func (p *TenantPool) extQueryTimeout() time.Duration {
+	if ns := p.extQueryTimeoutDur.Load(); ns > 0 {
+		return time.Duration(ns)
+	}
+	return 5 * time.Second
 }
 
 // SetTenantReadAfterWrite enables or disables opt-in tenant-level read-after-write routing.
@@ -561,14 +865,94 @@ func (p *TenantPool) Close() {
 	p.CloseAllIdle()
 }
 
+func (p *TenantPool) maxPinnedClients() int64 {
+	p.semMu.Lock()
+	mb := p.maxBackends
+	p.semMu.Unlock()
+	cap := int64(mb / 5)
+	if cap < 1 {
+		cap = 1
+	}
+	return cap
+}
+
+func (p *TenantPool) tryPinSession(st *clientSessionState) bool {
+	if st == nil {
+		return false
+	}
+	if st.sessionPinned {
+		return true
+	}
+	p.pinMu.Lock()
+	defer p.pinMu.Unlock()
+	if p.pinnedClients.Load() >= p.maxPinnedClients() {
+		return false
+	}
+	st.sessionPinned = true
+	p.pinnedClients.Add(1)
+	if p.pinnedSessions == nil {
+		p.pinnedSessions = make(map[uint64]*clientSessionState)
+	}
+	p.pinnedSessions[st.clientID] = st
+	return true
+}
+
+func (p *TenantPool) unpinSession(st *clientSessionState) {
+	if st == nil || !st.sessionPinned {
+		return
+	}
+	p.pinMu.Lock()
+	if p.pinnedSessions != nil {
+		delete(p.pinnedSessions, st.clientID)
+	}
+	p.pinnedClients.Add(-1)
+	st.sessionPinned = false
+	p.pinMu.Unlock()
+}
+
+// UpdateReadEngineLSN updates the cached read-engine LSN from the push LSN stream.
+func (p *TenantPool) UpdateReadEngineLSN(lsn uint64) {
+	if p == nil || lsn == 0 {
+		return
+	}
+	for {
+		cur := p.readEngineLSN.Load()
+		if lsn <= cur {
+			break
+		}
+		if p.readEngineLSN.CompareAndSwap(cur, lsn) {
+			break
+		}
+	}
+	p.readEngineLSNUpdatedAt.Store(time.Now().UnixNano())
+	p.recordReadEngineSuccess()
+}
+
+func (p *TenantPool) evictIdlePinnedSessions() int {
+	p.pinMu.Lock()
+	var toEvict []*clientSessionState
+	for _, st := range p.pinnedSessions {
+		if st != nil && !st.isBackendInFlight() && st.getTxStatus() == 'I' {
+			toEvict = append(toEvict, st)
+		}
+	}
+	p.pinMu.Unlock()
+	for _, st := range toEvict {
+		if st.sessionCancel != nil {
+			st.sessionCancel()
+		}
+		if st.client != nil {
+			_ = st.client.Close()
+		}
+	}
+	return len(toEvict)
+}
+
 func (p *TenantPool) RequestDrain(timeout time.Duration) error {
 	p.draining.Store(true)
-	if n := p.pinnedClients.Load(); n > 0 {
-		p.draining.Store(false)
-		return fmt.Errorf("drain vetoed: %d pinned client session(s)", n)
-	}
+	p.evictIdlePinnedSessions()
 	hasActiveWork := func() bool {
-		if p.activeTxCount.Load() > 0 {
+		if p.activeTxCount.Load() > 0 || p.pinnedClients.Load() > 0 {
 			return true
 		}
 		p.semMu.Lock()
@@ -578,11 +962,21 @@ func (p *TenantPool) RequestDrain(timeout time.Duration) error {
 	}
 	deadline := time.Now().Add(timeout)
 	for hasActiveWork() {
+		p.evictIdlePinnedSessions()
 		if time.Now().After(deadline) {
 			p.draining.Store(false)
+			if n := p.pinnedClients.Load(); n > 0 && p.activeTxCount.Load() == 0 {
+				return fmt.Errorf("drain vetoed: %d pinned client session(s)", n)
+			}
 			return fmt.Errorf("drain vetoed: %d active transaction(s) exceeded drain timeout", p.activeTxCount.Load())
 		}
 		time.Sleep(15 * time.Millisecond)
+	}
+	if evicted := p.evictIdlePinnedSessions(); evicted > 0 {
+		waitDeadline := time.Now().Add(200 * time.Millisecond)
+		for p.pinnedClients.Load() > 0 && time.Now().Before(waitDeadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
 	}
 	if n := p.pinnedClients.Load(); n > 0 {
 		p.draining.Store(false)
@@ -603,6 +997,10 @@ func (p *TenantPool) IsDraining() bool {
 }
 
 func (p *TenantPool) authenticateClient(client net.Conn, startupUser, expectedPass string, gwPID, gwSecret uint32, metrics *MetricsRegistry) bool {
+	return p.authenticateClientWithHook(client, startupUser, expectedPass, gwPID, gwSecret, metrics, nil)
+}
+
+func (p *TenantPool) authenticateClientWithHook(client net.Conn, startupUser, expectedPass string, gwPID, gwSecret uint32, metrics *MetricsRegistry, postAuth func() error) bool {
 	if expectedPass == "" {
 		if metrics != nil {
 			metrics.RecordAuthFailure()
@@ -611,26 +1009,43 @@ func (p *TenantPool) authenticateClient(client net.Conn, startupUser, expectedPa
 		return false
 	}
 
-	if _, err := client.Write(BuildAuthCleartext()); err != nil {
-		return false
+	if p.getAuthMethod() == "scram-sha-256" {
+		if err := SCRAMSHA256ServerAuth(client, expectedPass); err != nil {
+			if metrics != nil {
+				metrics.RecordAuthFailure()
+			}
+			_, _ = client.Write(BuildErrorResponse("FATAL", "28P01", fmt.Sprintf("password authentication failed for user %q", startupUser)))
+			return false
+		}
+	} else {
+		if _, err := client.Write(BuildAuthCleartext()); err != nil {
+			return false
+		}
+
+		mtype, mbody, err := ReadPGPacket(client)
+		if err != nil || mtype != 'p' {
+			if metrics != nil {
+				metrics.RecordAuthFailure()
+			}
+			_, _ = client.Write(BuildErrorResponse("FATAL", "28P01", "password authentication failed"))
+			return false
+		}
+		off := 0
+		gotPass := ReadCStr(mbody, &off)
+		if !ConstantTimeEquals(gotPass, expectedPass) {
+			if metrics != nil {
+				metrics.RecordAuthFailure()
+			}
+			_, _ = client.Write(BuildErrorResponse("FATAL", "28P01", fmt.Sprintf("password authentication failed for user %q", startupUser)))
+			return false
+		}
 	}
 
-	mtype, mbody, err := ReadPGPacket(client)
-	if err != nil || mtype != 'p' {
-		if metrics != nil {
-			metrics.RecordAuthFailure()
+	if postAuth != nil {
+		if err := postAuth(); err != nil {
+			_, _ = client.Write(BuildErrorResponse("FATAL", "53300", err.Error()))
+			return false
 		}
-		_, _ = client.Write(BuildErrorResponse("FATAL", "28P01", "password authentication failed"))
-		return false
-	}
-	off := 0
-	gotPass := ReadCStr(mbody, &off)
-	if !ConstantTimeEquals(gotPass, expectedPass) {
-		if metrics != nil {
-			metrics.RecordAuthFailure()
-		}
-		_, _ = client.Write(BuildErrorResponse("FATAL", "28P01", fmt.Sprintf("password authentication failed for user %q", startupUser)))
-		return false
 	}
 
 	msgs := [][]byte{
@@ -654,7 +1069,7 @@ func (p *TenantPool) releaseCurrent(st *clientSessionState, dirty bool) {
 	if st.cancelReg != nil {
 		st.cancelReg.Unregister(st.gwPID, st.gwSecret)
 	}
-	st.backendInFlight = false
+	st.setBackendInFlight(false)
 	if st.currentBackend != nil {
 		p.releaseBackend(st.currentBackend, dirty)
 		st.currentBackend = nil
@@ -669,8 +1084,8 @@ func (p *TenantPool) getWriteGovernor() *WriteGovernor {
 }
 
 func (p *TenantPool) acquireWritePermit(ctx context.Context, st *clientSessionState, bytesIn uint64, qStart time.Time, queryType string, execCount uint64) (*WritePermit, bool, bool) {
-	if st.currentBackend != nil {
-		return nil, true, true
+	if st.txWritePermit != nil {
+		return st.txWritePermit, true, true
 	}
 	gov := p.getWriteGovernor()
 	if gov == nil || !gov.IsEnabled() {
@@ -757,37 +1172,113 @@ func (p *TenantPool) recordQueryMetrics(st *clientSessionState, qStart time.Time
 	}
 }
 
-func (p *TenantPool) ensureSessionAndStmts(b *BackendConn, st *clientSessionState) bool {
-	if len(st.sessionVars) > 0 {
-		var sql strings.Builder
-		for k, v := range st.sessionVars {
-			fmt.Fprintf(&sql, "SET %s = %s; ", k, v)
-		}
-		if !execSimpleBackend(b, sql.String()) {
-			return false
-		}
+func sqlMutatesSessionState(sql string) bool {
+	if strings.TrimSpace(sql) == "" {
+		return false
 	}
-	for _, def := range st.clientStmts {
-		if _, ok := b.PreparedStmts[def.GlobalName]; ok {
+	for _, toks := range LexPostgreSQL(sql) {
+		if len(toks) == 0 {
 			continue
 		}
-		if def.IsSQLPrep {
-			prepSQL := fmt.Sprintf("PREPARE %s%s AS %s", def.GlobalName, def.TypeList, def.Query)
-			if !execSimpleBackend(b, prepSQL) {
-				return false
-			}
-		} else {
-			if _, err := b.Conn.Write(BuildParseMessage(def.GlobalName, def.Query, def.ParamOIDs)); err != nil {
-				return false
-			}
-			if _, err := b.Conn.Write(BuildSyncMessage()); err != nil {
-				return false
-			}
-			if !drainUntilReadyBackend(b) {
-				return false
+		if toks[0].Kind == TokWord {
+			switch toks[0].Upper {
+			case "SET", "RESET", "DISCARD":
+				return true
 			}
 		}
-		b.PreparedStmts[def.GlobalName] = struct{}{}
+		for i := 0; i+1 < len(toks); i++ {
+			if toks[i].Kind == TokWord && toks[i].Upper == "SET_CONFIG" &&
+				toks[i+1].Kind == TokPunct && toks[i+1].Raw == "(" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func evictPreparedStmtOnBackend(b *BackendConn, globalName string) bool {
+	if b == nil || b.Conn == nil || globalName == "" {
+		return false
+	}
+	_ = b.Conn.SetDeadline(time.Now().Add(5 * time.Second))
+	defer func() { _ = b.Conn.SetDeadline(time.Time{}) }()
+	if _, err := b.Conn.Write(BuildCloseMessage('S', globalName)); err != nil {
+		return false
+	}
+	if _, err := b.Conn.Write(BuildSyncMessage()); err != nil {
+		return false
+	}
+	return drainUntilReadyBackend(b)
+}
+
+func (p *TenantPool) ensureSessionAndStmts(b *BackendConn, st *clientSessionState) bool {
+	if b.PreparedStmts == nil {
+		b.PreparedStmts = NewPreparedStmtLRU(DefaultBackendPreparedStmtCap)
+	}
+	if len(st.sessionVars) > 0 {
+		keys := make([]string, 0, len(st.sessionVars))
+		for k := range st.sessionVars {
+			if strings.EqualFold(k, "air.read_watermark") {
+				continue
+			}
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var sql strings.Builder
+		for _, k := range keys {
+			fmt.Fprintf(&sql, "SET %s = %s; ", k, st.sessionVars[k])
+		}
+		if sql.Len() > 0 {
+			if !execSimpleBackend(b, sql.String()) {
+				return false
+			}
+			b.NeedsReset = true
+		}
+	}
+	if len(st.clientStmts) > 0 {
+		stmtKeys := make([]string, 0, len(st.clientStmts))
+		for k := range st.clientStmts {
+			stmtKeys = append(stmtKeys, k)
+		}
+		sort.Strings(stmtKeys)
+		var missing []PreparedDef
+		for _, k := range stmtKeys {
+			def := st.clientStmts[k]
+			// Pass 1: Promote already-cached statements in deterministic order so
+			// EvictOneIfFull() in Pass 2 never self-evicts a statement needed by st.
+			if !b.PreparedStmts.Contains(def.GlobalName) {
+				missing = append(missing, def)
+			}
+		}
+		for _, def := range missing {
+			if evicted, didEvict := b.PreparedStmts.EvictOneIfFull(); didEvict {
+				if !evictPreparedStmtOnBackend(b, evicted) {
+					return false
+				}
+			}
+			if def.IsSQLPrep {
+				prepSQL := fmt.Sprintf("PREPARE %s%s AS %s", def.GlobalName, def.TypeList, def.Query)
+				if !execSimpleBackend(b, prepSQL) {
+					return false
+				}
+			} else {
+				_ = b.Conn.SetDeadline(time.Now().Add(5 * time.Second))
+				if _, err := b.Conn.Write(BuildParseMessage(def.GlobalName, def.Query, def.ParamOIDs)); err != nil {
+					_ = b.Conn.SetDeadline(time.Time{})
+					return false
+				}
+				if _, err := b.Conn.Write(BuildSyncMessage()); err != nil {
+					_ = b.Conn.SetDeadline(time.Time{})
+					return false
+				}
+				if !drainUntilReadyBackend(b) {
+					_ = b.Conn.SetDeadline(time.Time{})
+					return false
+				}
+				_ = b.Conn.SetDeadline(time.Time{})
+			}
+			b.PreparedStmts.Add(def.GlobalName)
+		}
 	}
 	return true
 }
@@ -828,11 +1319,13 @@ func (p *TenantPool) ensureBackend(ctx context.Context, st *clientSessionState) 
 		host, sockDir, port := p.host, p.sockDir, p.port
 		p.mu.Unlock()
 		st.cancelReg.Register(st.gwPID, st.gwSecret, CancelTarget{
+			TLS:           p.getBackendTLS(),
 			Host:          host,
 			SockDir:       sockDir,
 			Port:          port,
 			BackendPID:    b.BackendPID,
 			BackendSecret: b.BackendSecret,
+			IsPGBackend:   true,
 		})
 	}
 	return poolWaitUs, true
@@ -851,32 +1344,62 @@ func (p *TenantPool) executeSimpleAndRelayWithCommitHook(ctx context.Context, st
 		p.recordQueryMetrics(st, qStart, poolWaitUs, bytesIn, relayStats{}, true, 1, queryType)
 		return true, true, false
 	}
-	st.backendInFlight = true
+	st.setBackendInFlight(true)
 	p.mu.Lock()
 	whost, wsock, wport := p.host, p.sockDir, p.port
 	p.mu.Unlock()
 	b := st.currentBackend
+	stopAfter := context.AfterFunc(ctx, func() {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			b.Close()
+		}
+	})
+	defer stopAfter()
+	if st.sessionCtx != nil {
+		stopSessionAfter := context.AfterFunc(st.sessionCtx, func() {
+			b.Close()
+		})
+		defer stopSessionAfter()
+	}
 	stopWatch := watchClientDisconnect(ctx, st.client, func() {
 		if st.metrics != nil {
 			st.metrics.RecordClientDisconnect()
 			st.metrics.RecordQueryCancellation()
 		}
 		st.cancelActiveQuery()
-		sendBackendCancel(whost, wsock, wport, b.BackendPID, b.BackendSecret)
-		_ = b.Conn.Close()
+		sendBackendCancelPG(whost, wsock, wport, b.BackendPID, b.BackendSecret, p.getBackendTLS())
+		b.Close()
 	})
 	defer stopWatch()
+	_ = st.currentBackend.Conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	if _, err := st.currentBackend.Conn.Write(wireMsg); err != nil {
+		_ = st.currentBackend.Conn.SetWriteDeadline(time.Time{})
+		stopWatch()
 		p.releaseCurrent(st, true)
 		return false, false, false
 	}
-	rstats, txStatus, hadErr, relayOK := relayUntilReadyWithHook(st.currentBackend, st.client, holdCommitBoundary, onCommitBoundary)
+	_ = st.currentBackend.Conn.SetWriteDeadline(time.Time{})
+	var sawRollback bool
+	wrappedHook := func(cb *BackendConn, txStatus byte, hadErr bool, sawCommitTag bool, sawRollbackTag bool) {
+		sawRollback = sawRollbackTag
+		if onCommitBoundary != nil {
+			onCommitBoundary(cb, txStatus, hadErr, sawCommitTag, sawRollbackTag)
+		}
+	}
+	onBeforeReady := func(txStatus byte) {
+		st.setTxStatus(txStatus)
+		st.setBackendInFlight(false)
+		stopWatch()
+	}
+	rstats, txStatus, hadErr, relayOK := relayUntilReadyWithAllHooks(st.currentBackend, st.client, holdCommitBoundary, wrappedHook, nil, nil, onBeforeReady)
+	stopWatch()
 	if !relayOK {
 		p.releaseCurrent(st, true)
 		return false, false, false
 	}
-	st.txStatus = txStatus
-	st.backendInFlight = false
+	st.setTxStatus(txStatus)
+	st.finalizeTxSessionVars(hadErr, sawRollback)
+	st.setBackendInFlight(false)
 	p.recordQueryMetrics(st, qStart, poolWaitUs, bytesIn, rstats, hadErr, 1, queryType)
 	p.updateTxCount(st)
 	return hadErr, true, true
@@ -913,11 +1436,25 @@ func (p *TenantPool) syncReadEngineForQuery(ctx context.Context, st *clientSessi
 		}
 		return 0, minWriteLSN, false
 	}
+	updatedAt := p.readEngineLSNUpdatedAt.Load()
+	pushFresh := updatedAt > 0 && time.Since(time.Unix(0, updatedAt)) < 10*time.Second
+	if pushFresh && rlsn > 0 && minWriteLSN != ^uint64(0) && (minWriteLSN == 0 || rlsn >= minWriteLSN) {
+		if isHalfOpenProbe {
+			p.readProbeInFlight.Store(false)
+		}
+		readHealthy = p.readEngineHealthy.Load()
+		if isSusp {
+			readHealthy = true
+			minWriteLSN = 0
+		}
+		return rlsn, minWriteLSN, readHealthy
+	}
 	if tryProbe && !isSusp && minWriteLSN != ^uint64(0) && (isHalfOpenProbe || rlsn == 0 || (minWriteLSN > 0 && rlsn < minWriteLSN)) {
 		if rb, err := p.acquireReadBackend(ctx, st.clientID); err == nil && rb != nil {
 			if fresh, ok := queryLSNBackend(rb, "SELECT COALESCE(pg_last_wal_replay_lsn(), pg_current_wal_lsn())::text"); ok {
 				rlsn = fresh
 				p.readEngineLSN.Store(fresh)
+				p.readEngineLSNUpdatedAt.Store(time.Now().UnixNano())
 			}
 			p.recordReadEngineSuccess()
 			p.releaseReadBackend(rb, false)
@@ -1031,11 +1568,16 @@ func (p *TenantPool) tryExecuteOnReadEngineWithWatermark(ctx context.Context, st
 	rb, err := p.acquireReadBackend(ctx, st.clientID)
 	poolWaitUs := uint64(time.Since(waitStart).Microseconds())
 	if err != nil || rb == nil {
+		if ctx.Err() != nil {
+			_, _ = st.client.Write(BuildErrorResponse("ERROR", "57014", ctx.Err().Error()))
+			if _, werr := st.client.Write(BuildReadyForQuery(st.txStatus)); werr != nil {
+				return true, false, false
+			}
+			p.recordQueryMetrics(st, qStart, poolWaitUs, bytesIn, relayStats{}, true, 1, queryType)
+			return true, true, false
+		}
 		if p.recordReadEngineFailure() && st.metrics != nil {
 			st.metrics.RecordReadBreakerTrip()
-		}
-		if ctx.Err() != nil {
-			return true, false, false
 		}
 		if p.isSuspended() {
 			log.Printf("[air-gateway] read-engine acquire failed tenant=%s err=%v (tenant suspended; not waking primary for read query)", p.tenantID, err)
@@ -1055,6 +1597,14 @@ func (p *TenantPool) tryExecuteOnReadEngineWithWatermark(ctx context.Context, st
 	wantWatermark := formatReadWatermark(reqGen, reqMinLSN)
 	if !p.ensureSessionAndStmts(rb, st) || !p.ensureReadBackendWatermark(rb, wantWatermark) {
 		p.releaseReadBackend(rb, true)
+		if ctx.Err() != nil {
+			_, _ = st.client.Write(BuildErrorResponse("ERROR", "57014", ctx.Err().Error()))
+			if _, werr := st.client.Write(BuildReadyForQuery(st.txStatus)); werr != nil {
+				return true, false, false
+			}
+			p.recordQueryMetrics(st, qStart, poolWaitUs, bytesIn, relayStats{}, true, 1, queryType)
+			return true, true, false
+		}
 		if p.recordReadEngineFailure() && st.metrics != nil {
 			st.metrics.RecordReadBreakerTrip()
 		}
@@ -1091,13 +1641,19 @@ func (p *TenantPool) tryExecuteOnReadEngineWithWatermark(ctx context.Context, st
 		}
 		st.cancelActiveQuery()
 		sendBackendCancel(rhost, rsock, rport, rb.BackendPID, rb.BackendSecret, p.readTLS)
-		_ = rb.Conn.Close()
+		rb.Close()
 	})
 	defer stopWatch()
 	if _, err := rb.Conn.Write(wireMsg); err != nil {
+		stopWatch()
 		p.releaseReadBackend(rb, true)
 		if ctx.Err() != nil {
-			return true, false, false
+			_, _ = st.client.Write(BuildErrorResponse("ERROR", "57014", ctx.Err().Error()))
+			if _, werr := st.client.Write(BuildReadyForQuery(st.txStatus)); werr != nil {
+				return true, false, false
+			}
+			p.recordQueryMetrics(st, qStart, poolWaitUs, bytesIn, relayStats{}, true, 1, queryType)
+			return true, true, false
 		}
 		if p.isSuspended() {
 			if _, werr := st.client.Write(BuildErrorResponse("ERROR", "57P03", "read engine write failed while database is suspended")); werr != nil {
@@ -1113,9 +1669,15 @@ func (p *TenantPool) tryExecuteOnReadEngineWithWatermark(ctx context.Context, st
 	}
 	firstT, firstBody, err := ReadPGPacket(rb.Conn)
 	if err != nil {
+		stopWatch()
 		p.releaseReadBackend(rb, true)
 		if ctx.Err() != nil {
-			return true, false, false
+			_, _ = st.client.Write(BuildErrorResponse("ERROR", "57014", ctx.Err().Error()))
+			if _, werr := st.client.Write(BuildReadyForQuery(st.txStatus)); werr != nil {
+				return true, false, false
+			}
+			p.recordQueryMetrics(st, qStart, poolWaitUs, bytesIn, relayStats{}, true, 1, queryType)
+			return true, true, false
 		}
 		if p.isSuspended() {
 			if _, werr := st.client.Write(BuildErrorResponse("ERROR", "57P03", "read engine read failed while database is suspended")); werr != nil {
@@ -1129,7 +1691,7 @@ func (p *TenantPool) tryExecuteOnReadEngineWithWatermark(ctx context.Context, st
 		}
 		return false, true, false
 	}
-	if firstT == 'E' && (!p.isSuspended() || isSnapshotBehindError(firstBody)) {
+	if firstT == 'E' && ctx.Err() == nil && !isQueryCanceledError(firstBody) && (!p.isSuspended() || isSnapshotBehindError(firstBody)) {
 		behind := isSnapshotBehindError(firstBody)
 		if !behind {
 			log.Printf("[air-gateway] read-engine returned error for tenant=%s (falling back to primary)", p.tenantID)
@@ -1141,6 +1703,7 @@ func (p *TenantPool) tryExecuteOnReadEngineWithWatermark(ctx context.Context, st
 		for {
 			t, b, rerr := ReadPGPacket(rb.Conn)
 			if rerr != nil {
+				stopWatch()
 				p.releaseReadBackend(rb, true)
 				return false, true, behind
 			}
@@ -1151,34 +1714,54 @@ func (p *TenantPool) tryExecuteOnReadEngineWithWatermark(ctx context.Context, st
 				break
 			}
 		}
+		stopWatch()
 		p.releaseReadBackend(rb, txStatus != 'I')
 		return false, true, behind
-	}
-	if _, err := st.client.Write(BuildPGMessage(firstT, firstBody)); err != nil {
-		p.releaseReadBackend(rb, true)
-		return false, false, false
 	}
 	var rstats relayStats
 	var txStatus byte = 'I'
 	var hadErr bool
+	if firstT == 'E' {
+		hadErr = true
+	}
 	if firstT == 'Z' {
 		if len(firstBody) > 0 {
 			txStatus = firstBody[0]
 		}
+		st.setTxStatus(txStatus)
+		st.setBackendInFlight(false)
+		stopWatch()
+		if _, err := st.client.Write(BuildPGMessage(firstT, firstBody)); err != nil {
+			p.releaseReadBackend(rb, true)
+			return false, false, false
+		}
 	} else {
+		if _, err := st.client.Write(BuildPGMessage(firstT, firstBody)); err != nil {
+			stopWatch()
+			p.releaseReadBackend(rb, true)
+			return false, false, false
+		}
 		var relayOK bool
-		rstats, txStatus, hadErr, relayOK = relayUntilReady(rb, st.client)
+		var relayErr bool
+		rstats, txStatus, relayErr, relayOK = relayUntilReadyWithAllHooks(rb, st.client, false, nil, nil, nil, func(ts byte) {
+			st.setTxStatus(ts)
+			st.setBackendInFlight(false)
+			stopWatch()
+		})
+		hadErr = hadErr || relayErr
 		if !relayOK {
+			stopWatch()
 			p.releaseReadBackend(rb, true)
 			return false, false, false
 		}
 	}
+	stopWatch()
 	rstats.bytesOut += uint64(5 + len(firstBody))
 	if firstT == 'D' {
 		rstats.rowsReturned++
 		rstats.dataRowBytes += uint64(len(firstBody))
 	}
-	st.txStatus = txStatus
+	st.setTxStatus(txStatus)
 	p.releaseReadBackend(rb, hadErr || st.txStatus != 'I')
 	p.recordQueryMetrics(st, qStart, poolWaitUs, bytesIn, rstats, hadErr, 1, queryType)
 	return true, true, false
@@ -1196,36 +1779,135 @@ func (p *TenantPool) handleSimpleQuery(st *clientSessionState, mbody []byte) boo
 	trimmed := strings.TrimSpace(q)
 	queryType := ClassifyQueryType(trimmed)
 
-	if IsSessionPinningSQL(trimmed) && !st.sessionPinned {
-		st.sessionPinned = true
-		p.pinnedClients.Add(1)
+	if isReservedReadWatermarkMutation(trimmed) {
+		if _, err := st.client.Write(BuildErrorResponse("ERROR", "42501", `permission denied to set parameter "air.read_watermark"`)); err != nil {
+			return false
+		}
+		if _, err := st.client.Write(BuildReadyForQuery(st.txStatus)); err != nil {
+			return false
+		}
+		p.recordQueryMetrics(st, qStart, 0, bytesIn, relayStats{}, true, 1, queryType)
+		return true
 	}
 
-	if sm := reSetStmt.FindStringSubmatch(trimmed); sm != nil {
-		key, val := sm[1], sm[2]
+	if isSetSmugglingSQL(trimmed) {
+		if _, err := st.client.Write(BuildErrorResponse("ERROR", "42601", "cannot mix SET/RESET with non-SET statements outside a transaction block")); err != nil {
+			return false
+		}
+		if _, err := st.client.Write(BuildReadyForQuery(st.txStatus)); err != nil {
+			return false
+		}
+		p.recordQueryMetrics(st, qStart, 0, bytesIn, relayStats{}, true, 1, queryType)
+		return true
+	}
+
+	if IsSessionPinningSQL(trimmed) && !st.sessionPinned {
+		if !p.tryPinSession(st) {
+			if _, err := st.client.Write(BuildErrorResponse("ERROR", "53300", "session pinning quota exceeded (<= 20% of pool_max_backends)")); err != nil {
+				return false
+			}
+			if _, err := st.client.Write(BuildReadyForQuery(st.txStatus)); err != nil {
+				return false
+			}
+			p.recordQueryMetrics(st, qStart, 0, bytesIn, relayStats{}, true, 1, queryType)
+			return true
+		}
+	}
+
+	if key, val, isLocal, ok := parseSetScopedAST(trimmed); ok {
+		if strings.EqualFold(key, "air.read_watermark") {
+			if _, err := st.client.Write(BuildErrorResponse("ERROR", "42501", `permission denied to set parameter "air.read_watermark"`)); err != nil {
+				return false
+			}
+			if _, err := st.client.Write(BuildReadyForQuery(st.txStatus)); err != nil {
+				return false
+			}
+			p.recordQueryMetrics(st, qStart, 0, bytesIn, relayStats{}, true, 1, queryType)
+			return true
+		}
+		hadErr, ioOK, ok := p.executeSimpleAndRelay(qctx, st, BuildPGMessage('Q', mbody), bytesIn, qStart, queryType)
+		if !ok {
+			return ioOK
+		}
+		if !hadErr && !isLocal {
+			st.applySessionVar(key, val)
+		}
+		if st.currentBackend != nil {
+			st.currentBackend.NeedsReset = true
+		}
+	} else if key, ok := parseResetScopedAST(trimmed); ok {
+		if strings.EqualFold(key, "air.read_watermark") {
+			if _, err := st.client.Write(BuildErrorResponse("ERROR", "42501", `permission denied to set parameter "air.read_watermark"`)); err != nil {
+				return false
+			}
+			if _, err := st.client.Write(BuildReadyForQuery(st.txStatus)); err != nil {
+				return false
+			}
+			p.recordQueryMetrics(st, qStart, 0, bytesIn, relayStats{}, true, 1, queryType)
+			return true
+		}
 		hadErr, ioOK, ok := p.executeSimpleAndRelay(qctx, st, BuildPGMessage('Q', mbody), bytesIn, qStart, queryType)
 		if !ok {
 			return ioOK
 		}
 		if !hadErr {
-			st.sessionVars[key] = val
+			st.applySessionReset(key)
+			if st.currentBackend != nil {
+				st.currentBackend.ReadWatermark = ""
+				st.currentBackend.NeedsReset = true
+			}
 		}
-	} else if sm := reResetStmt.FindStringSubmatch(trimmed); sm != nil {
-		key := sm[1]
+	} else if discardKind, ok := parseDiscardAST(trimmed); ok {
 		hadErr, ioOK, ok := p.executeSimpleAndRelay(qctx, st, BuildPGMessage('Q', mbody), bytesIn, qStart, queryType)
 		if !ok {
 			return ioOK
 		}
 		if !hadErr {
-			if strings.EqualFold(key, "ALL") {
-				clear(st.sessionVars)
-			} else {
-				delete(st.sessionVars, key)
+			if strings.EqualFold(discardKind, "ALL") {
+				st.applySessionReset("ALL")
+				clear(st.clientStmts)
+				if st.currentBackend != nil && st.currentBackend.PreparedStmts != nil {
+					st.currentBackend.PreparedStmts.Clear()
+				}
+			} else if strings.EqualFold(discardKind, "PLANS") {
+				clear(st.clientStmts)
+				if st.currentBackend != nil && st.currentBackend.PreparedStmts != nil {
+					st.currentBackend.PreparedStmts.Clear()
+				}
+			}
+			if st.currentBackend != nil {
+				st.currentBackend.ReadWatermark = ""
+				st.currentBackend.NeedsReset = true
 			}
 		}
 	} else if sm := rePrepareStmt.FindStringSubmatch(trimmed); sm != nil {
 		clientName, typeList, innerQ := sm[1], sm[2], sm[3]
-		globalName := fmt.Sprintf("_air_s_%d_%d", st.clientID, p.stmtSeq.Add(1))
+		globalName := virtualPreparedStmtName(innerQ, nil, typeList, true)
+		if st.currentBackend != nil && st.currentBackend.PreparedStmts != nil && st.currentBackend.PreparedStmts.Contains(globalName) {
+			st.clientStmts[clientName] = PreparedDef{
+				ClientName: clientName,
+				GlobalName: globalName,
+				TypeList:   typeList,
+				Query:      innerQ,
+				IsSQLPrep:  true,
+			}
+			if _, err := st.client.Write(BuildPGMessage('C', appendCStr(nil, "PREPARE"))); err != nil {
+				return false
+			}
+			if _, err := st.client.Write(BuildReadyForQuery(st.txStatus)); err != nil {
+				return false
+			}
+			p.recordQueryMetrics(st, qStart, 0, bytesIn, relayStats{}, false, 1, queryType)
+			return true
+		}
+		if st.currentBackend != nil && st.currentBackend.PreparedStmts != nil {
+			if evicted, didEvict := st.currentBackend.PreparedStmts.EvictOneIfFull(); didEvict {
+				if !evictPreparedStmtOnBackend(st.currentBackend, evicted) {
+					p.releaseCurrent(st, true)
+					return false
+				}
+			}
+		}
 		rewritten := fmt.Sprintf("PREPARE %s%s AS %s", globalName, typeList, innerQ)
 		hadErr, ioOK, ok := p.executeSimpleAndRelay(qctx, st, BuildSimpleQuery(rewritten), bytesIn, qStart, queryType)
 		if !ok {
@@ -1240,36 +1922,40 @@ func (p *TenantPool) handleSimpleQuery(st *clientSessionState, mbody []byte) boo
 				IsSQLPrep:  true,
 			}
 			if st.currentBackend != nil {
-				st.currentBackend.PreparedStmts[globalName] = struct{}{}
+				if st.currentBackend.PreparedStmts == nil {
+					st.currentBackend.PreparedStmts = NewPreparedStmtLRU(DefaultBackendPreparedStmtCap)
+				}
+				st.currentBackend.PreparedStmts.Add(globalName)
 			}
 		}
 	} else if sm := reDeallocStmt.FindStringSubmatch(trimmed); sm != nil {
 		cname := sm[1]
-		var deallocSQL, erasedGlobal string
 		deallocAll := strings.EqualFold(cname, "ALL")
+		if !deallocAll {
+			if _, ok := st.clientStmts[cname]; ok {
+				delete(st.clientStmts, cname)
+				if _, err := st.client.Write(BuildPGMessage('C', appendCStr(nil, "DEALLOCATE"))); err != nil {
+					return false
+				}
+				if _, err := st.client.Write(BuildReadyForQuery(st.txStatus)); err != nil {
+					return false
+				}
+				p.recordQueryMetrics(st, qStart, 0, bytesIn, relayStats{}, false, 1, queryType)
+				return true
+			}
+		}
+		deallocSQL := "DEALLOCATE " + cname
 		if deallocAll {
 			deallocSQL = "DEALLOCATE ALL"
-		} else if def, ok := st.clientStmts[cname]; ok {
-			erasedGlobal = def.GlobalName
-			deallocSQL = "DEALLOCATE " + erasedGlobal
-		} else {
-			deallocSQL = "DEALLOCATE " + cname
 		}
 		hadErr, ioOK, ok := p.executeSimpleAndRelay(qctx, st, BuildSimpleQuery(deallocSQL), bytesIn, qStart, queryType)
 		if !ok {
 			return ioOK
 		}
-		if !hadErr {
-			if deallocAll {
-				clear(st.clientStmts)
-				if st.currentBackend != nil {
-					clear(st.currentBackend.PreparedStmts)
-				}
-			} else if erasedGlobal != "" {
-				delete(st.clientStmts, cname)
-				if st.currentBackend != nil {
-					delete(st.currentBackend.PreparedStmts, erasedGlobal)
-				}
+		if !hadErr && deallocAll {
+			clear(st.clientStmts)
+			if st.currentBackend != nil && st.currentBackend.PreparedStmts != nil {
+				st.currentBackend.PreparedStmts.Clear()
 			}
 		}
 	} else {
@@ -1384,9 +2070,22 @@ func (p *TenantPool) handleSimpleQuery(st *clientSessionState, mbody []byte) boo
 					p.finalizeCommitBoundary(st, b, &tok, hasDDL || st.txHasDDL, txStatus, hadErr, sawCommitTag, sawRollbackTag)
 				}
 			}
+			prevTxStatus := st.txStatus
 			hadErr, ioOK, ok := p.executeSimpleAndRelayWithCommitHook(qctx, st, BuildPGMessage('Q', outBody), bytesIn, qStart, queryType, strictRAW && tok.active, onCommit)
 			if permit != nil {
-				permit.Release(hadErr || !ok)
+				if !ok {
+					permit.Release(true)
+					if st.txWritePermit == permit {
+						st.txWritePermit = nil
+					}
+				} else if st.txStatus == 'I' {
+					permit.Release(hadErr)
+					if st.txWritePermit == permit {
+						st.txWritePermit = nil
+					}
+				} else {
+					st.txWritePermit = permit
+				}
 			}
 			if !ok {
 				if strictRAW && tok.active {
@@ -1399,6 +2098,67 @@ func (p *TenantPool) handleSimpleQuery(st *clientSessionState, mbody []byte) boo
 					}
 				}
 				return ioOK
+			}
+			if !hadErr && st.txStatus != 'E' {
+				if rawStmts := LexPostgreSQL(trimmed); len(rawStmts) > 1 {
+					simTx := prevTxStatus
+					if simTx == 0 {
+						simTx = 'I'
+					}
+					for _, stmtToks := range rawStmts {
+						if len(stmtToks) == 0 {
+							continue
+						}
+						head := stmtToks[0].Upper
+						if head == "BEGIN" || head == "START" {
+							simTx = 'T'
+							continue
+						}
+						if head == "COMMIT" || head == "END" {
+							simTx = 'I'
+							saved := st.txStatus
+							st.txStatus = 'I'
+							st.finalizeTxSessionVars(false, false)
+							st.txStatus = saved
+							continue
+						}
+						if head == "ROLLBACK" || head == "ABORT" {
+							// Check if ROLLBACK TO [SAVEPOINT]
+							isSavepoint := false
+							for _, tk := range stmtToks[1:] {
+								if tk.Upper == "TO" {
+									isSavepoint = true
+									break
+								}
+							}
+							if !isSavepoint {
+								simTx = 'I'
+								saved := st.txStatus
+								st.txStatus = 'I'
+								st.finalizeTxSessionVars(false, true)
+								st.txStatus = saved
+							}
+							continue
+						}
+						startPos := stmtToks[0].Pos
+						lastTok := stmtToks[len(stmtToks)-1]
+						endPos := lastTok.Pos + len(lastTok.Raw)
+						if startPos < 0 || endPos > len(trimmed) || startPos >= endPos {
+							continue
+						}
+						subSQL := trimmed[startPos:endPos]
+						saved := st.txStatus
+						st.txStatus = simTx
+						if k, v, isLoc, ok := parseSetScopedAST(subSQL); ok && !isLoc {
+							st.applySessionVar(k, v)
+						} else if k, ok := parseResetScopedAST(subSQL); ok {
+							st.applySessionReset(k)
+						} else if dk, ok := parseDiscardAST(subSQL); ok && strings.EqualFold(dk, "ALL") {
+							st.applySessionReset("ALL")
+						}
+						st.txStatus = saved
+					}
+				}
 			}
 			if strictRAW {
 				if tok.active {
@@ -1422,6 +2182,9 @@ func (p *TenantPool) handleSimpleQuery(st *clientSessionState, mbody []byte) boo
 				hasWrite := ClassifySQLForRouting(trimmed).Target == RouteTargetWriteEngine
 				hasDDL := ClassifyWriteRequest(trimmed, false) == WriteClassDDLAdmin
 				p.recordPrimaryWriteState(st, st.currentBackend, hasWrite, hasDDL)
+			}
+			if !hadErr && st.currentBackend != nil && sqlMutatesSessionState(trimmed) {
+				st.currentBackend.NeedsReset = true
 			}
 		}
 	}
@@ -1465,14 +2228,42 @@ type extMsg struct {
 func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType byte, terminatorBody []byte, extBatch *[]extMsg, extBatchBytes *int) bool {
 	qStart := time.Now()
 	st.queryCPUStartUs = threadCPUTimeUs()
-	qctx, endQuery := st.beginQueryContext()
+	baseQctx, endQuery := st.beginQueryContext()
 	defer endQuery()
+	qctx, extCancel := context.WithTimeout(baseQctx, p.extQueryTimeout())
+	defer extCancel()
 	*extBatch = append(*extBatch, extMsg{msgType: terminatorType, body: terminatorBody})
 	var bytesIn, execCount uint64
 	var batchSQLs []string
 	var execSQLs []string
 	batchParsed := make(map[string]string)
 	batchPortals := make(map[string]string)
+	rejectBatchBeforeForward := func(sqlstate, msg, pq string) bool {
+		if st.bufTracker != nil {
+			st.bufTracker.ReleaseAll()
+		}
+		if cap(*extBatch) > 256 {
+			*extBatch = nil
+		} else {
+			*extBatch = (*extBatch)[:0]
+		}
+		*extBatchBytes = 0
+		if _, err := st.client.Write(BuildErrorResponse("ERROR", sqlstate, msg)); err != nil {
+			return false
+		}
+		if terminatorType == 'S' {
+			if _, err := st.client.Write(BuildReadyForQuery(st.txStatus)); err != nil {
+				return false
+			}
+			st.extInFlight = false
+			st.extErrored = false
+		} else {
+			st.extInFlight = true
+			st.extErrored = true
+		}
+		p.recordQueryMetrics(st, qStart, 0, bytesIn, relayStats{}, true, execCount, ClassifyQueryType(pq))
+		return true
+	}
 	for _, m := range *extBatch {
 		bytesIn += uint64(5 + len(m.body))
 		switch m.msgType {
@@ -1480,6 +2271,15 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 			off := 0
 			sname := ReadCStr(m.body, &off)
 			if pq := ReadCStr(m.body, &off); pq != "" {
+				if isReservedReadWatermarkMutation(pq) {
+					return rejectBatchBeforeForward("42501", `permission denied to set parameter "air.read_watermark"`, pq)
+				}
+				if isSetSmugglingSQL(pq) {
+					return rejectBatchBeforeForward("42601", "cannot mix SET/RESET with non-SET statements outside a transaction block", pq)
+				}
+				if isDiscardOrResetSQL(pq) && st.currentBackend != nil {
+					st.currentBackend.ReadWatermark = ""
+				}
 				batchSQLs = append(batchSQLs, pq)
 				batchParsed[sname] = pq
 			}
@@ -1640,24 +2440,123 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 	}
 
 	var batchHadErr bool
-	runBatchOnBackend := func(targetB *BackendConn, isReadBackend bool, waitUs uint64, holdCommit bool, onCommit commitBoundaryHook) int {
-		type undoParse struct {
-			cname   string
-			gname   string
-			hadPrev bool
-			prev    PreparedDef
+	runBatchOnBackend := func(targetB *BackendConn, isReadBackend bool, waitUs uint64, holdCommit bool, onCommit commitBoundaryHook, onBeforeReady func(byte)) int {
+		type stmtOpKind uint8
+		const (
+			stmtOpParse stmtOpKind = iota
+			stmtOpSQLPrepare
+			stmtOpDeallocAll
+			stmtOpDeallocOne
+			stmtOpCloseStmt
+		)
+		type pendingStmtOp struct {
+			kind  stmtOpKind
+			cname string
+			gname string
+			def   PreparedDef
 		}
-		var undoParses []undoParse
-		preparedMsgs := make([]extMsg, 0, len(*extBatch))
+		var pendingParses []pendingStmtOp
+		var pendingCloses []pendingStmtOp
+		var pendingSQLCmds []pendingStmtOp
 
-		rollbackParses := func() {
-			for i := len(undoParses) - 1; i >= 0; i-- {
-				u := undoParses[i]
-				delete(targetB.PreparedStmts, u.gname)
-				if u.hadPrev {
-					st.clientStmts[u.cname] = u.prev
-				} else {
-					delete(st.clientStmts, u.cname)
+		batchStmts := make(map[string]PreparedDef, len(st.clientStmts))
+		for k, v := range st.clientStmts {
+			batchStmts[k] = v
+		}
+		preparedMsgs := make([]extMsg, 0, len(*extBatch))
+		synthTr := &batchSynthTracker{
+			synthBefore: []int{0},
+		}
+
+		if targetB.PreparedStmts == nil {
+			targetB.PreparedStmts = NewPreparedStmtLRU(DefaultBackendPreparedStmtCap)
+		}
+		for _, pq := range batchSQLs {
+			if sqlMutatesSessionState(pq) {
+				targetB.NeedsReset = true
+				break
+			}
+		}
+		if !isReadBackend {
+			newParses := 0
+			for _, m := range *extBatch {
+				switch m.msgType {
+				case 'P':
+					_, _, q, oids := RewriteParseBody(m.body, "")
+					gn := virtualPreparedStmtName(q, oids, "", false)
+					if !targetB.PreparedStmts.Contains(gn) {
+						newParses++
+					}
+				case 'B':
+					off := 0
+					_ = ReadCStr(m.body, &off)
+					sname := ReadCStr(m.body, &off)
+					if def, ok := batchStmts[sname]; ok {
+						targetB.PreparedStmts.Contains(def.GlobalName)
+					}
+				case 'D':
+					if len(m.body) > 1 && m.body[0] == 'S' {
+						off := 1
+						sname := ReadCStr(m.body, &off)
+						if def, ok := batchStmts[sname]; ok {
+							targetB.PreparedStmts.Contains(def.GlobalName)
+						}
+					}
+				}
+			}
+			for targetB.PreparedStmts.Len()+newParses > targetB.PreparedStmts.cap {
+				evicted, didEvict := targetB.PreparedStmts.EvictOneIfFull()
+				if !didEvict {
+					// Evict oldest even if not full to make room for batch
+					if back := targetB.PreparedStmts.order.Back(); back != nil {
+						evicted = back.Value.(string)
+						targetB.PreparedStmts.Delete(evicted)
+						didEvict = true
+					}
+				}
+				if !didEvict {
+					break
+				}
+				if !evictPreparedStmtOnBackend(targetB, evicted) {
+					return -1
+				}
+			}
+		}
+
+		onStmtEvent := func(msgType byte, body []byte) {
+			switch msgType {
+			case '1': // ParseComplete
+				if len(pendingParses) > 0 {
+					op := pendingParses[0]
+					pendingParses = pendingParses[1:]
+					st.clientStmts[op.cname] = op.def
+					targetB.PreparedStmts.Add(op.gname)
+				}
+			case '3': // CloseComplete
+				if len(pendingCloses) > 0 {
+					op := pendingCloses[0]
+					pendingCloses = pendingCloses[1:]
+					if op.cname != "" {
+						delete(st.clientStmts, op.cname)
+					}
+				}
+			case 'C': // CommandComplete
+				tag := parseCommandCompleteTag(body)
+				if tag == "PREPARE" || strings.HasPrefix(tag, "DEALLOCATE") {
+					if len(pendingSQLCmds) > 0 {
+						op := pendingSQLCmds[0]
+						pendingSQLCmds = pendingSQLCmds[1:]
+						switch op.kind {
+						case stmtOpSQLPrepare:
+							st.clientStmts[op.cname] = op.def
+							targetB.PreparedStmts.Add(op.gname)
+						case stmtOpDeallocAll:
+							clear(st.clientStmts)
+							targetB.PreparedStmts.Clear()
+						case stmtOpDeallocOne:
+							delete(st.clientStmts, op.cname)
+						}
+					}
 				}
 			}
 		}
@@ -1667,82 +2566,113 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 			bb := m.body
 			switch bt {
 			case 'P':
-				gname := fmt.Sprintf("_air_s_%d_%d", st.clientID, p.stmtSeq.Add(1))
-				rewritten, cname, query, oids := RewriteParseBody(bb, gname)
+				_, cname, query, oids := RewriteParseBody(bb, "")
 				trimmedQ := strings.TrimSpace(query)
+				gname := virtualPreparedStmtName(query, oids, "", false)
+				rewritten := MakeParseBody(gname, query, oids)
+				isSQLPrep := false
 
 				if psm := rePrepareStmt.FindStringSubmatch(trimmedQ); psm != nil {
+					isSQLPrep = true
 					sqlCname, sqlTlist, sqlInner := psm[1], psm[2], psm[3]
-					sqlGname := fmt.Sprintf("_air_s_%d_%d", st.clientID, p.stmtSeq.Add(1))
+					sqlGname := virtualPreparedStmtName(sqlInner, nil, sqlTlist, true)
 					query = fmt.Sprintf("PREPARE %s%s AS %s", sqlGname, sqlTlist, sqlInner)
+					gname = virtualPreparedStmtName(query, oids, "", false)
 					rewritten = MakeParseBody(gname, query, oids)
-					var sqlUndo undoParse
-					sqlUndo.cname = sqlCname
-					sqlUndo.gname = sqlGname
-					if prev, ok := st.clientStmts[sqlCname]; ok {
-						sqlUndo.hadPrev = true
-						sqlUndo.prev = prev
-					}
-					undoParses = append(undoParses, sqlUndo)
-					st.clientStmts[sqlCname] = PreparedDef{
+					sqlDef := PreparedDef{
 						ClientName: sqlCname,
 						GlobalName: sqlGname,
 						TypeList:   sqlTlist,
 						Query:      sqlInner,
 						IsSQLPrep:  true,
 					}
-					targetB.PreparedStmts[sqlGname] = struct{}{}
+					batchStmts[sqlCname] = sqlDef
+					pendingSQLCmds = append(pendingSQLCmds, pendingStmtOp{
+						kind:  stmtOpSQLPrepare,
+						cname: sqlCname,
+						gname: sqlGname,
+						def:   sqlDef,
+					})
 				} else if psm := reExecuteStmt.FindStringSubmatch(trimmedQ); psm != nil {
-					if def, ok := st.clientStmts[psm[2]]; ok {
+					if def, ok := batchStmts[psm[2]]; ok {
 						query = psm[1] + def.GlobalName + psm[3]
+						gname = virtualPreparedStmtName(query, oids, "", false)
 						rewritten = MakeParseBody(gname, query, oids)
 					}
 				} else if psm := reDeallocStmt.FindStringSubmatch(trimmedQ); psm != nil {
 					sqlCname := psm[1]
 					if strings.EqualFold(sqlCname, "ALL") {
-						clear(st.clientStmts)
-						clear(targetB.PreparedStmts)
-					} else if def, ok := st.clientStmts[sqlCname]; ok {
+						clear(batchStmts)
+						pendingSQLCmds = append(pendingSQLCmds, pendingStmtOp{kind: stmtOpDeallocAll})
+					} else if def, ok := batchStmts[sqlCname]; ok {
 						query = "DEALLOCATE " + def.GlobalName
+						gname = virtualPreparedStmtName(query, oids, "", false)
 						rewritten = MakeParseBody(gname, query, oids)
-						delete(targetB.PreparedStmts, def.GlobalName)
-						delete(st.clientStmts, sqlCname)
+						delete(batchStmts, sqlCname)
+						pendingSQLCmds = append(pendingSQLCmds, pendingStmtOp{
+							kind:  stmtOpDeallocOne,
+							cname: sqlCname,
+							gname: def.GlobalName,
+						})
 					}
 				}
 
+				if isDiscardOrResetSQL(query) {
+					targetB.ReadWatermark = ""
+					targetB.NeedsReset = true
+					if st.currentBackend != nil {
+						st.currentBackend.ReadWatermark = ""
+						st.currentBackend.NeedsReset = true
+					}
+				}
 				if IsSessionPinningSQL(query) && !st.sessionPinned {
-					st.sessionPinned = true
-					p.pinnedClients.Add(1)
+					if !p.tryPinSession(st) {
+						_, _ = st.client.Write(BuildErrorResponse("ERROR", "53300", "session pinning quota exceeded (<= 20% of pool_max_backends)"))
+						if terminatorType == 'S' {
+							_, _ = st.client.Write(BuildReadyForQuery(st.txStatus))
+						}
+						return 1
+					}
 				}
-				var u undoParse
-				u.cname = cname
-				u.gname = gname
-				if prev, ok := st.clientStmts[cname]; ok {
-					u.hadPrev = true
-					u.prev = prev
-				}
-				undoParses = append(undoParses, u)
-
-				st.clientStmts[cname] = PreparedDef{
+				def := PreparedDef{
 					ClientName: cname,
 					GlobalName: gname,
 					Query:      query,
 					ParamOIDs:  oids,
 				}
-				targetB.PreparedStmts[gname] = struct{}{}
+				batchStmts[cname] = def
+				if !isReadBackend && !isSQLPrep && targetB.PreparedStmts.Contains(gname) {
+					st.clientStmts[cname] = def
+					synthTr.synthBefore[len(synthTr.steps)]++
+					continue
+				}
+				pendingParses = append(pendingParses, pendingStmtOp{
+					kind:  stmtOpParse,
+					cname: cname,
+					gname: gname,
+					def:   def,
+				})
 				bb = rewritten
 			case 'B':
 				off := 0
 				pname := ReadCStr(bb, &off)
 				sname := ReadCStr(bb, &off)
-				if st.clientPortals != nil {
-					if def, ok := st.clientStmts[sname]; ok {
+				if def, ok := batchStmts[sname]; ok {
+					if st.clientPortals != nil {
 						st.clientPortals[pname] = def.Query
 					}
+					if isDiscardOrResetSQL(def.Query) {
+						targetB.ReadWatermark = ""
+						targetB.NeedsReset = true
+						if st.currentBackend != nil {
+							st.currentBackend.ReadWatermark = ""
+							st.currentBackend.NeedsReset = true
+						}
+					}
 				}
-				bb = RewriteBindBody(bb, st.clientStmts)
+				bb = RewriteBindBody(bb, batchStmts)
 			case 'D':
-				bb, _ = RewriteNamedOpBody(bb, st.clientStmts, false)
+				bb, _ = RewriteNamedOpBody(bb, batchStmts, false)
 			case 'C':
 				if len(bb) > 0 && bb[0] == 'P' && st.clientPortals != nil {
 					off := 1
@@ -1750,36 +2680,53 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 					delete(st.clientPortals, pname)
 				}
 				var erased string
-				bb, erased = RewriteNamedOpBody(bb, st.clientStmts, true)
+				bb, erased = RewriteNamedOpBody(bb, batchStmts, true)
 				if erased != "" {
-					if def, ok := st.clientStmts[erased]; ok {
-						delete(targetB.PreparedStmts, def.GlobalName)
-						delete(st.clientStmts, erased)
+					var gname string
+					if def, ok := batchStmts[erased]; ok {
+						gname = def.GlobalName
+						delete(batchStmts, erased)
 					}
+					// Decouple client Close('S') from backend eviction: close a non-existent
+					// sentinel name so PG returns CloseComplete ('3') while keeping the
+					// shared virtualized statement in targetB.PreparedStmts.
+					bb = append([]byte{'S'}, appendCStr(nil, "_air_nop_close")...)
+					pendingCloses = append(pendingCloses, pendingStmtOp{
+						kind:  stmtOpCloseStmt,
+						cname: erased,
+						gname: gname,
+					})
+				} else if len(bb) > 0 && bb[0] == 'S' {
+					bb = append([]byte{'S'}, appendCStr(nil, "_air_nop_close")...)
+					pendingCloses = append(pendingCloses, pendingStmtOp{kind: stmtOpCloseStmt})
 				}
 			}
 
+			_ = targetB.Conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if _, err := targetB.Conn.Write(BuildPGMessage(bt, bb)); err != nil {
-				rollbackParses()
+				_ = targetB.Conn.SetWriteDeadline(time.Time{})
 				if isReadBackend {
 					return 0
 				}
 				return -1
 			}
+			_ = targetB.Conn.SetWriteDeadline(time.Time{})
 			preparedMsgs = append(preparedMsgs, extMsg{msgType: bt, body: bb})
+			if bt == 'P' || bt == 'B' || bt == 'D' || bt == 'E' || bt == 'C' {
+				synthTr.steps = append(synthTr.steps, bt)
+				synthTr.synthBefore = append(synthTr.synthBefore, 0)
+			}
 		}
 
 		if terminatorType == 'S' {
 			if isReadBackend && (!isSusp || strictRAW) {
 				const readFallbackBufferCap = 1 << 20 // 1 MiB bounded pre-stream fallback buffer
-				rstats, txStatus, hadErr, streamStarted, snapshotBehind, clientOK := relayReadBackendBatchWithStatus(targetB.Conn, st.client, readFallbackBufferCap)
+				rstats, txStatus, hadErr, streamStarted, snapshotBehind, queryCanceled, clientOK := relayReadBackendBatchWithStatusCancel(targetB.Conn, st.client, readFallbackBufferCap, onStmtEvent)
 				if !clientOK {
-					rollbackParses()
 					return -1
 				}
-				if hadErr && !streamStarted {
+				if hadErr && !streamStarted && !queryCanceled {
 					// Zero bytes sent to client -> safe to fall back to PostgreSQL.
-					rollbackParses()
 					if snapshotBehind {
 						return 2
 					}
@@ -1788,24 +2735,19 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 					}
 					return 0
 				}
-				if hadErr {
-					// Partial rows were already streamed; error was forwarded to client.
-					// Never retry on PostgreSQL after streaming has started.
-					rollbackParses()
+				if onBeforeReady != nil {
+					onBeforeReady(txStatus)
 				}
-				st.txStatus = txStatus
+				st.setTxStatus(txStatus)
 				p.recordQueryMetrics(st, qStart, waitUs, bytesIn, rstats, hadErr, execCount, batchQueryType)
 				return 1
 			}
-			rstats, txStatus, hadErr, ok := relayUntilReadyWithHook(targetB, st.client, holdCommit, onCommit)
+			rstats, txStatus, hadErr, ok := relayUntilReadyWithAllHooks(targetB, st.client, holdCommit, onCommit, onStmtEvent, synthTr, onBeforeReady)
 			if !ok {
 				return -1
 			}
 			batchHadErr = hadErr
-			st.txStatus = txStatus
-			if hadErr {
-				rollbackParses()
-			}
+			st.setTxStatus(txStatus)
 			p.recordQueryMetrics(st, qStart, waitUs, bytesIn, rstats, hadErr, execCount, batchQueryType)
 			if !strictRAW && !isReadBackend && rport > 0 && !hadErr {
 				p.recordPrimaryWriteState(st, targetB, batchHasWrite, batchHasDDL)
@@ -1813,14 +2755,11 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 			return 1
 		}
 
-		rstats, hadErr, ok := relayFlushBatchWithHook(targetB, st.client, preparedMsgs, holdCommit, onCommit)
+		rstats, hadErr, ok := relayFlushBatchWithAllHooks(targetB, st.client, preparedMsgs, holdCommit, onCommit, onStmtEvent, synthTr)
 		if !ok {
 			return -1
 		}
 		batchHadErr = hadErr
-		if hadErr {
-			rollbackParses()
-		}
 		p.recordQueryMetrics(st, qStart, waitUs, bytesIn, rstats, hadErr, execCount, batchQueryType)
 		return 1
 	}
@@ -1844,9 +2783,9 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 		}
 		waitStart := time.Now()
 		rb, err := p.acquireReadBackend(qctx, st.clientID)
+		rwaitUs := uint64(time.Since(waitStart).Microseconds())
 		snapshotBehindFallback := false
 		if err == nil && rb != nil {
-			rwaitUs := uint64(time.Since(waitStart).Microseconds())
 			p.recordReadEngineSuccess()
 			wantWatermark := ""
 			if strictRAW {
@@ -1856,6 +2795,17 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 				p.mu.Lock()
 				rhost, rsock, rport := p.readHost, p.readSockDir, p.readPort
 				p.mu.Unlock()
+				if st.cancelReg != nil && rb.BackendPID != 0 {
+					st.cancelReg.Register(st.gwPID, st.gwSecret, CancelTarget{
+						Host:          rhost,
+						SockDir:       rsock,
+						Port:          rport,
+						TLS:           p.readTLS,
+						BackendPID:    rb.BackendPID,
+						BackendSecret: rb.BackendSecret,
+						IsPGBackend:   false,
+					})
+				}
 				stopWatch := watchClientDisconnect(qctx, st.client, func() {
 					if st.metrics != nil {
 						st.metrics.RecordClientDisconnect()
@@ -1863,10 +2813,17 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 					}
 					st.cancelActiveQuery()
 					sendBackendCancel(rhost, rsock, rport, rb.BackendPID, rb.BackendSecret, p.readTLS)
-					_ = rb.Conn.Close()
+					rb.Close()
 				})
-				rc := runBatchOnBackend(rb, true, rwaitUs, false, nil)
+				rc := runBatchOnBackend(rb, true, rwaitUs, false, nil, func(txStatus byte) {
+					st.setTxStatus(txStatus)
+					st.setBackendInFlight(false)
+					stopWatch()
+				})
 				stopWatch()
+				if st.cancelReg != nil && rb.BackendPID != 0 {
+					st.cancelReg.Unregister(st.gwPID, st.gwSecret)
+				}
 				if st.metrics != nil {
 					st.metrics.DecReadEngineInFlight()
 					st.metrics.RecordReadEngineRequest(time.Since(reStart))
@@ -1879,6 +2836,8 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 					if st.clientPortals != nil {
 						clear(st.clientPortals)
 					}
+					st.extInFlight = false
+					st.extErrored = false
 					p.releaseReadBackend(rb, st.txStatus != 'I')
 					return true
 				}
@@ -1887,7 +2846,19 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 					// Keep the read backend pooled and do not trip the read circuit breaker.
 					snapshotBehindFallback = true
 					p.releaseReadBackend(rb, false)
-				} else if rc == -1 || qctx.Err() != nil {
+				} else if qctx.Err() != nil {
+					resetExtBatch()
+					p.releaseReadBackend(rb, true)
+					if rc != -1 {
+						_, _ = st.client.Write(BuildErrorResponse("ERROR", "57014", qctx.Err().Error()))
+						if _, werr := st.client.Write(BuildReadyForQuery(st.txStatus)); werr != nil {
+							return false
+						}
+						p.recordQueryMetrics(st, qStart, rwaitUs, bytesIn, relayStats{}, true, execCount, batchQueryType)
+						return true
+					}
+					return false
+				} else if rc == -1 {
 					resetExtBatch()
 					p.releaseReadBackend(rb, true)
 					if p.recordReadEngineFailure() && st.metrics != nil {
@@ -1906,6 +2877,15 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 					st.metrics.RecordReadEngineRequest(time.Since(reStart))
 				}
 				p.releaseReadBackend(rb, true)
+				if qctx.Err() != nil {
+					resetExtBatch()
+					_, _ = st.client.Write(BuildErrorResponse("ERROR", "57014", qctx.Err().Error()))
+					if _, werr := st.client.Write(BuildReadyForQuery(st.txStatus)); werr != nil {
+						return false
+					}
+					p.recordQueryMetrics(st, qStart, rwaitUs, bytesIn, relayStats{}, true, execCount, batchQueryType)
+					return true
+				}
 				if p.recordReadEngineFailure() && st.metrics != nil {
 					st.metrics.RecordReadBreakerTrip()
 				}
@@ -1915,12 +2895,17 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 				st.metrics.DecReadEngineInFlight()
 				st.metrics.RecordReadEngineRequest(time.Since(reStart))
 			}
-			if p.recordReadEngineFailure() && st.metrics != nil {
-				st.metrics.RecordReadBreakerTrip()
-			}
 			if qctx.Err() != nil {
 				resetExtBatch()
-				return false
+				_, _ = st.client.Write(BuildErrorResponse("ERROR", "57014", qctx.Err().Error()))
+				if _, werr := st.client.Write(BuildReadyForQuery(st.txStatus)); werr != nil {
+					return false
+				}
+				p.recordQueryMetrics(st, qStart, rwaitUs, bytesIn, relayStats{}, true, execCount, batchQueryType)
+				return true
+			}
+			if p.recordReadEngineFailure() && st.metrics != nil {
+				st.metrics.RecordReadBreakerTrip()
 			}
 		}
 		if isSusp && !snapshotBehindFallback {
@@ -1986,34 +2971,64 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 		return true
 	}
 
-	st.backendInFlight = true
+	st.setBackendInFlight(true)
 	p.mu.Lock()
 	whost, wsock, wport := p.host, p.sockDir, p.port
 	p.mu.Unlock()
 	b := st.currentBackend
+	stopAfter := context.AfterFunc(qctx, func() {
+		if errors.Is(qctx.Err(), context.DeadlineExceeded) {
+			b.Close()
+		}
+	})
+	defer stopAfter()
+	if st.sessionCtx != nil {
+		stopSessionAfter := context.AfterFunc(st.sessionCtx, func() {
+			b.Close()
+		})
+		defer stopSessionAfter()
+	}
 	stopWatch := watchClientDisconnect(qctx, st.client, func() {
 		if st.metrics != nil {
 			st.metrics.RecordClientDisconnect()
 			st.metrics.RecordQueryCancellation()
 		}
 		st.cancelActiveQuery()
-		sendBackendCancel(whost, wsock, wport, b.BackendPID, b.BackendSecret)
-		_ = b.Conn.Close()
+		sendBackendCancelPG(whost, wsock, wport, b.BackendPID, b.BackendSecret, p.getBackendTLS())
+		b.Close()
 	})
+	defer stopWatch()
 	var onCommit commitBoundaryHook
 	if strictRAW && tok.active {
 		onCommit = func(cb *BackendConn, txStatus byte, hadErr bool, sawCommitTag bool, sawRollbackTag bool) {
 			p.finalizeCommitBoundary(st, cb, &tok, batchHasDDL || st.txHasDDL, txStatus, hadErr, sawCommitTag, sawRollbackTag)
 		}
 	}
-	rc := runBatchOnBackend(st.currentBackend, false, poolWaitUs, strictRAW && tok.active, onCommit)
+	rc := runBatchOnBackend(st.currentBackend, false, poolWaitUs, strictRAW && tok.active, onCommit, func(txStatus byte) {
+		st.setTxStatus(txStatus)
+		st.setBackendInFlight(false)
+		stopWatch()
+	})
 	stopWatch()
 	if permit != nil {
-		permit.Release(rc < 0)
+		if rc < 0 {
+			permit.Release(true)
+			if st.txWritePermit == permit {
+				st.txWritePermit = nil
+			}
+		} else if st.txStatus == 'I' {
+			permit.Release(batchHadErr)
+			if st.txWritePermit == permit {
+				st.txWritePermit = nil
+			}
+		} else {
+			st.txWritePermit = permit
+		}
 	}
 	resetExtBatch()
-	st.backendInFlight = false
+	st.setBackendInFlight(false)
 	if rc == -1 {
+		st.extErrored = true
 		if strictRAW && tok.active {
 			p.watermark.MarkUncertain(&tok)
 		}
@@ -2049,31 +3064,65 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 			}
 		}
 	}
-	if terminatorType == 'S' {
+	if terminatorType == 'H' {
+		st.extInFlight = true
+		if batchHadErr {
+			st.extErrored = true
+		}
+	} else if terminatorType == 'S' {
 		if st.clientPortals != nil {
 			clear(st.clientPortals)
 		}
 		p.updateTxCount(st)
+		if !batchHadErr {
+			st.extInFlight = false
+			st.extErrored = false
+		} else {
+			st.extErrored = true
+		}
 		if st.txStatus == 'I' && !st.sessionPinned {
-			p.releaseCurrent(st, false)
+			p.releaseCurrent(st, batchHadErr)
 		}
 	}
 	return true
 }
 
 func (p *TenantPool) ServeClient(client net.Conn, startupUser, expectedPass string, touchActivity func(), metrics *MetricsRegistry, cancelReg *CancelRegistry, clientIdleTimeoutMS int) {
-	clientID := p.clientSeq.Add(1)
-	gwPID := uint32(10000 + (clientID % 50000))
-	var gwSecret uint32
+	p.ServeClientWithPostAuth(client, startupUser, expectedPass, touchActivity, metrics, cancelReg, clientIdleTimeoutMS, nil)
+}
+
+func generateCryptoSecret() (uint32, error) {
 	var sb [4]byte
-	if _, err := rand.Read(sb[:]); err == nil {
-		gwSecret = binary.BigEndian.Uint32(sb[:])
+	for i := 0; i < 8; i++ {
+		if _, err := rand.Read(sb[:]); err != nil {
+			return 0, err
+		}
+		if v := binary.BigEndian.Uint32(sb[:]); v != 0 {
+			return v, nil
+		}
 	}
-	if gwSecret == 0 {
-		gwSecret = uint32(0x9e3779b9 ^ (clientID * 2654435761))
+	return 0, fmt.Errorf("crypto/rand returned zero secret repeatedly")
+}
+
+func (p *TenantPool) ServeClientWithPostAuth(client net.Conn, startupUser, expectedPass string, touchActivity func(), metrics *MetricsRegistry, cancelReg *CancelRegistry, clientIdleTimeoutMS int, postAuth func() error) {
+	clientID := p.clientSeq.Add(1)
+	var gwPID uint32
+	if cancelReg != nil {
+		gwPID = cancelReg.AllocGWPID()
+	} else {
+		slot := uint32(clientID & 0xFFFFF)
+		if slot == 0 {
+			slot = 1
+		}
+		gwPID = (1 << 20) | slot
+	}
+	gwSecret, err := generateCryptoSecret()
+	if err != nil {
+		_ = client.Close()
+		return
 	}
 
-	if !p.authenticateClient(client, startupUser, expectedPass, gwPID, gwSecret, metrics) {
+	if !p.authenticateClientWithHook(client, startupUser, expectedPass, gwPID, gwSecret, metrics, postAuth) {
 		return
 	}
 
@@ -2104,27 +3153,33 @@ func (p *TenantPool) ServeClient(client net.Conn, startupUser, expectedPass stri
 	sessCtx, sessCancel := context.WithCancel(baseCtx)
 
 	st := &clientSessionState{
-		client:        client,
-		startupUser:   startupUser,
-		clientID:      clientID,
-		gwPID:         gwPID,
-		gwSecret:      gwSecret,
-		metrics:       metrics,
-		cancelReg:     cancelReg,
-		sessionCtx:    sessCtx,
-		sessionCancel: sessCancel,
-		sessionVars:   make(map[string]string),
-		clientStmts:   make(map[string]PreparedDef),
-		clientPortals: make(map[string]string),
-		txStatus:      'I',
-		bufTracker:    tracker,
-		touchActivity: touchActivity,
+		client:             client,
+		startupUser:        startupUser,
+		clientID:           clientID,
+		gwPID:              gwPID,
+		gwSecret:           gwSecret,
+		metrics:            metrics,
+		cancelReg:          cancelReg,
+		sessionCtx:         sessCtx,
+		sessionCancel:      sessCancel,
+		sessionVars:        make(map[string]string),
+		pendingSessionVars: make(map[string]string),
+		pendingResetKeys:   make(map[string]struct{}),
+		clientStmts:        make(map[string]PreparedDef),
+		clientPortals:      make(map[string]string),
+		txStatus:           'I',
+		bufTracker:         tracker,
+		touchActivity:      touchActivity,
 	}
 	if cancelReg != nil {
 		cancelReg.RegisterSession(gwPID, gwSecret, st.cancelActiveQuery)
 	}
 	cleanup := func() {
 		sessCancel()
+		if st.txWritePermit != nil {
+			st.txWritePermit.Release(true)
+			st.txWritePermit = nil
+		}
 		if cancelReg != nil {
 			cancelReg.UnregisterSession(gwPID, gwSecret)
 		}
@@ -2132,7 +3187,7 @@ func (p *TenantPool) ServeClient(client net.Conn, startupUser, expectedPass stri
 			st.bufTracker.ReleaseAll()
 		}
 		if st.sessionPinned {
-			p.pinnedClients.Add(-1)
+			p.unpinSession(st)
 		}
 		if st.inTxCounted {
 			p.activeTxCount.Add(-1)
@@ -2140,7 +3195,7 @@ func (p *TenantPool) ServeClient(client net.Conn, startupUser, expectedPass stri
 				gov.RecordTxEnd(time.Since(st.txStartedAt))
 			}
 		}
-		p.releaseCurrent(st, st.txStatus != 'I' || st.sessionPinned || st.backendInFlight)
+		p.releaseCurrent(st, st.txStatus != 'I' || st.sessionPinned || st.backendInFlight || st.extInFlight || st.extErrored)
 	}
 	defer cleanup()
 
@@ -2151,7 +3206,7 @@ func (p *TenantPool) ServeClient(client net.Conn, startupUser, expectedPass stri
 		if clientIdleTimeoutMS > 0 {
 			_ = client.SetReadDeadline(time.Now().Add(time.Duration(clientIdleTimeoutMS) * time.Millisecond))
 		}
-		mtype, mbody, err := ReadPGPacket(client)
+		mtype, mbody, releaseSlab, err := ReadPGPacketSlab(client)
 		if err != nil {
 			return
 		}
@@ -2161,14 +3216,18 @@ func (p *TenantPool) ServeClient(client net.Conn, startupUser, expectedPass stri
 
 		switch mtype {
 		case 'X':
+			releaseSlab()
 			return
 		case 'Q':
-			if !p.handleSimpleQuery(st, mbody) {
+			ok := p.handleSimpleQuery(st, mbody)
+			releaseSlab()
+			if !ok {
 				return
 			}
 		case 'P', 'B', 'D', 'E', 'C':
 			pktBytes := 5 + len(mbody)
 			if err := st.bufTracker.Reserve(pktBytes); err != nil {
+				releaseSlab()
 				extBatch = nil
 				extBatchBytes = 0
 				st.bufTracker.ReleaseAll()
@@ -2178,13 +3237,27 @@ func (p *TenantPool) ServeClient(client net.Conn, startupUser, expectedPass stri
 				_, _ = client.Write(BuildErrorResponse("FATAL", "54000", err.Error()))
 				return
 			}
+			var bodyCopy []byte
+			if len(mbody) > 0 {
+				bodyCopy = make([]byte, len(mbody))
+				copy(bodyCopy, mbody)
+			}
+			releaseSlab()
+			st.extInFlight = true
 			extBatchBytes += pktBytes
-			extBatch = append(extBatch, extMsg{msgType: mtype, body: mbody})
+			extBatch = append(extBatch, extMsg{msgType: mtype, body: bodyCopy})
 		case 'S', 'H':
-			if !p.handleExtendedBatch(st, mtype, mbody, &extBatch, &extBatchBytes) {
+			var bodyCopy []byte
+			if len(mbody) > 0 {
+				bodyCopy = make([]byte, len(mbody))
+				copy(bodyCopy, mbody)
+			}
+			releaseSlab()
+			if !p.handleExtendedBatch(st, mtype, bodyCopy, &extBatch, &extBatchBytes) {
 				return
 			}
 		default:
+			releaseSlab()
 			if metrics != nil {
 				metrics.RecordProtocolError()
 			}
@@ -2208,11 +3281,7 @@ func (p *TenantPool) acquireSlot(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if p.manager != nil {
-		if err := p.manager.acquireGlobalBackendSlot(ctx); err != nil {
-			return err
-		}
-	}
+
 	stopAfter := context.AfterFunc(ctx, func() {
 		p.semMu.Lock()
 		p.semCond.Broadcast()
@@ -2222,26 +3291,18 @@ func (p *TenantPool) acquireSlot(ctx context.Context) error {
 
 	deadline := time.Now().Add(10 * time.Second)
 	p.semMu.Lock()
-	defer p.semMu.Unlock()
-
 	for p.activeBackends >= p.maxBackends {
 		if p.draining.Load() {
-			if p.manager != nil {
-				p.manager.releaseGlobalBackendSlot()
-			}
+			p.semMu.Unlock()
 			return fmt.Errorf("tenant %s is draining", p.tenantID)
 		}
 		if err := ctx.Err(); err != nil {
-			if p.manager != nil {
-				p.manager.releaseGlobalBackendSlot()
-			}
+			p.semMu.Unlock()
 			return err
 		}
 		rem := time.Until(deadline)
 		if rem <= 0 {
-			if p.manager != nil {
-				p.manager.releaseGlobalBackendSlot()
-			}
+			p.semMu.Unlock()
 			return fmt.Errorf("backend connection pool saturated for tenant %s", p.tenantID)
 		}
 		timer := time.AfterFunc(rem, func() {
@@ -2251,22 +3312,39 @@ func (p *TenantPool) acquireSlot(ctx context.Context) error {
 		timer.Stop()
 	}
 	if p.draining.Load() {
-		if p.manager != nil {
-			p.manager.releaseGlobalBackendSlot()
-		}
+		p.semMu.Unlock()
 		return fmt.Errorf("tenant %s is draining", p.tenantID)
 	}
 	p.activeBackends++
+	p.semMu.Unlock()
+
+	if p.manager != nil {
+		if err := p.manager.acquireGlobalBackendSlot(ctx, p.tenantID); err != nil {
+			p.releaseTenantSlot()
+			return err
+		}
+		if p.draining.Load() {
+			p.releaseSlot()
+			return fmt.Errorf("tenant %s is draining", p.tenantID)
+		}
+	} else if p.draining.Load() {
+		p.releaseTenantSlot()
+		return fmt.Errorf("tenant %s is draining", p.tenantID)
+	}
 	return nil
 }
 
-func (p *TenantPool) releaseSlot() {
+func (p *TenantPool) releaseTenantSlot() {
 	p.semMu.Lock()
 	if p.activeBackends > 0 {
 		p.activeBackends--
 	}
-	p.semMu.Unlock()
 	p.semCond.Signal()
+	p.semMu.Unlock()
+}
+
+func (p *TenantPool) releaseSlot() {
+	p.releaseTenantSlot()
 	if p.manager != nil {
 		p.manager.releaseGlobalBackendSlot()
 	}
@@ -2301,13 +3379,32 @@ func (p *TenantPool) acquireBackend(ctx context.Context, clientID uint64) (*Back
 			continue
 		}
 		if b.LastClientID != clientID {
-			if !execSimpleBackend(b, "DISCARD ALL;") {
+			if b.NeedsReset {
+				if !execSimpleBackend(b, "RESET ALL; DEALLOCATE ALL;") {
+					b.Close()
+					continue
+				}
+				b.NeedsReset = false
+				if b.PreparedStmts != nil {
+					b.PreparedStmts.Clear()
+				}
+				b.ReadWatermark = ""
+			} else if now.Sub(b.LastUsed) >= 5*time.Second || extractRawConn(b.Conn) == nil {
+				if !execSimpleBackend(b, "") {
+					b.Close()
+					continue
+				}
+			} else if isSocketDisconnected(extractRawConn(b.Conn)) {
 				b.Close()
 				continue
 			}
 			b.LastClientID = clientID
-			clear(b.PreparedStmts)
-		} else if !execSimpleBackend(b, "") {
+		} else if now.Sub(b.LastUsed) >= 5*time.Second || extractRawConn(b.Conn) == nil {
+			if !execSimpleBackend(b, "") {
+				b.Close()
+				continue
+			}
+		} else if isSocketDisconnected(extractRawConn(b.Conn)) {
 			b.Close()
 			continue
 		}
@@ -2331,7 +3428,7 @@ func (p *TenantPool) acquireBackend(ctx context.Context, clientID uint64) (*Back
 			return nil, fmt.Errorf("tenant %s is suspended and wake function is unavailable", p.tenantID)
 		}
 		log.Printf("[air-gateway] tenant=%s is suspended (port=%d); holding query and waking primary", p.tenantID, port)
-		wroute, werr := wake()
+		wroute, werr := p.wakeOnce(ctx, wake, false)
 		if werr != nil {
 			p.releaseSlot()
 			return nil, fmt.Errorf("wake tenant %s failed: %w", p.tenantID, werr)
@@ -2344,7 +3441,6 @@ func (p *TenantPool) acquireBackend(ctx context.Context, clientID uint64) (*Back
 			p.releaseSlot()
 			return nil, fmt.Errorf("wake tenant %s returned invalid port %d", p.tenantID, wroute.Port)
 		}
-		p.UpdateEndpoint(wroute.Host, wroute.SockDir, wroute.Port, wroute.AppPassword)
 		p.mu.Lock()
 		host, sockDir, port, pass = p.host, p.sockDir, p.port, p.appPassword
 		p.mu.Unlock()
@@ -2352,8 +3448,7 @@ func (p *TenantPool) acquireBackend(ctx context.Context, clientID uint64) (*Back
 	} else {
 		b, err = p.dialAndStartupCtx(ctx, host, sockDir, port, pass, clientID)
 		if err != nil && ctx.Err() == nil && wake != nil {
-			if wroute, werr := wake(); werr == nil && wroute.Port > 0 && ctx.Err() == nil {
-				p.UpdateEndpoint(wroute.Host, wroute.SockDir, wroute.Port, wroute.AppPassword)
+			if wroute, werr := p.wakeOnce(ctx, wake, true); werr == nil && wroute.Port > 0 && ctx.Err() == nil {
 				p.mu.Lock()
 				host, sockDir, port, pass = p.host, p.sockDir, p.port, p.appPassword
 				p.mu.Unlock()
@@ -2368,11 +3463,50 @@ func (p *TenantPool) acquireBackend(ctx context.Context, clientID uint64) (*Back
 	return b, nil
 }
 
+func (p *TenantPool) wakeOnce(ctx context.Context, wake WakeFn, force bool) (TenantRoute, error) {
+	ch := p.wakeGroup.DoChan("wake", func() (any, error) {
+		if !force {
+			p.mu.Lock()
+			if !p.suspended && p.port > 0 {
+				rt := TenantRoute{
+					TenantID:    p.tenantID,
+					State:       "ACTIVE",
+					Host:        p.host,
+					Port:        p.port,
+					SockDir:     p.sockDir,
+					AppPassword: p.appPassword,
+				}
+				p.mu.Unlock()
+				return rt, nil
+			}
+			p.mu.Unlock()
+		}
+		wroute, werr := wake()
+		if werr != nil {
+			return TenantRoute{}, werr
+		}
+		if wroute.Port <= 0 {
+			return TenantRoute{}, fmt.Errorf("wake tenant %s returned invalid port %d", p.tenantID, wroute.Port)
+		}
+		p.UpdateEndpoint(wroute.Host, wroute.SockDir, wroute.Port, wroute.AppPassword)
+		return wroute, nil
+	})
+	select {
+	case <-ctx.Done():
+		return TenantRoute{}, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return TenantRoute{}, res.Err
+		}
+		return res.Val.(TenantRoute), nil
+	}
+}
+
 func (p *TenantPool) releaseBackend(b *BackendConn, dirty bool) {
 	if b == nil {
 		return
 	}
-	if dirty {
+	if dirty || b.isClosed() {
 		b.Close()
 		p.releaseSlot()
 		return
@@ -2390,11 +3524,76 @@ func (p *TenantPool) releaseBackend(b *BackendConn, dirty bool) {
 	p.releaseSlot()
 }
 
+func (p *TenantPool) acquireReadSlot(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if p.draining.Load() {
+		return fmt.Errorf("tenant %s is draining", p.tenantID)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	stopAfter := context.AfterFunc(ctx, func() {
+		p.readSemMu.Lock()
+		p.readSemCond.Broadcast()
+		p.readSemMu.Unlock()
+	})
+	defer stopAfter()
+
+	deadline := time.Now().Add(10 * time.Second)
+	p.readSemMu.Lock()
+	limit := p.maxReadBackends
+	if limit <= 0 {
+		limit = p.maxBackends
+	}
+	for p.activeReadBackends >= limit {
+		if p.draining.Load() {
+			p.readSemMu.Unlock()
+			return fmt.Errorf("tenant %s is draining", p.tenantID)
+		}
+		if err := ctx.Err(); err != nil {
+			p.readSemMu.Unlock()
+			return err
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			p.readSemMu.Unlock()
+			return fmt.Errorf("read backend connection pool saturated for tenant %s", p.tenantID)
+		}
+		timer := time.AfterFunc(rem, func() {
+			p.readSemCond.Broadcast()
+		})
+		p.readSemCond.Wait()
+		timer.Stop()
+		limit = p.maxReadBackends
+		if limit <= 0 {
+			limit = p.maxBackends
+		}
+	}
+	if p.draining.Load() {
+		p.readSemMu.Unlock()
+		return fmt.Errorf("tenant %s is draining", p.tenantID)
+	}
+	p.activeReadBackends++
+	p.readSemMu.Unlock()
+	return nil
+}
+
+func (p *TenantPool) releaseReadSlot() {
+	p.readSemMu.Lock()
+	if p.activeReadBackends > 0 {
+		p.activeReadBackends--
+	}
+	p.readSemCond.Signal()
+	p.readSemMu.Unlock()
+}
+
 func (p *TenantPool) acquireReadBackend(ctx context.Context, clientID uint64) (*BackendConn, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
+	if err := p.acquireReadSlot(ctx); err != nil {
 		return nil, err
 	}
 	now := time.Now()
@@ -2416,14 +3615,32 @@ func (p *TenantPool) acquireReadBackend(ctx context.Context, clientID uint64) (*
 			continue
 		}
 		if b.LastClientID != clientID {
-			if !execSimpleBackend(b, "DISCARD ALL;") {
+			if b.NeedsReset {
+				if !execSimpleBackend(b, "RESET ALL; DEALLOCATE ALL;") {
+					b.Close()
+					continue
+				}
+				b.NeedsReset = false
+				if b.PreparedStmts != nil {
+					b.PreparedStmts.Clear()
+				}
+				b.ReadWatermark = ""
+			} else if now.Sub(b.LastUsed) >= 5*time.Second || extractRawConn(b.Conn) == nil {
+				if !execSimpleBackend(b, "") {
+					b.Close()
+					continue
+				}
+			} else if isSocketDisconnected(extractRawConn(b.Conn)) {
 				b.Close()
 				continue
 			}
 			b.LastClientID = clientID
-			clear(b.PreparedStmts)
-			b.ReadWatermark = ""
-		} else if !execSimpleBackend(b, "") {
+		} else if now.Sub(b.LastUsed) >= 5*time.Second || extractRawConn(b.Conn) == nil {
+			if !execSimpleBackend(b, "") {
+				b.Close()
+				continue
+			}
+		} else if isSocketDisconnected(extractRawConn(b.Conn)) {
 			b.Close()
 			continue
 		}
@@ -2434,17 +3651,24 @@ func (p *TenantPool) acquireReadBackend(ctx context.Context, clientID uint64) (*
 	rhost, rsock, rport, pass := p.readHost, p.readSockDir, p.readPort, p.appPassword
 	p.mu.Unlock()
 	if rport <= 0 && rsock == "" {
+		p.releaseReadSlot()
 		return nil, fmt.Errorf("read engine disabled")
 	}
-	return p.dialAndStartupCtx(ctx, rhost, rsock, rport, pass, clientID, p.readTLS)
+	b, err := p.dialAndStartupCtx(ctx, rhost, rsock, rport, pass, clientID, p.readTLS)
+	if err != nil {
+		p.releaseReadSlot()
+		return nil, err
+	}
+	return b, nil
 }
 
 func (p *TenantPool) releaseReadBackend(b *BackendConn, dirty bool) {
 	if b == nil {
 		return
 	}
-	if dirty {
+	if dirty || b.isClosed() {
 		b.Close()
+		p.releaseReadSlot()
 		return
 	}
 	b.LastUsed = time.Now()
@@ -2452,10 +3676,12 @@ func (p *TenantPool) releaseReadBackend(b *BackendConn, dirty bool) {
 	if len(p.readIdlePool) < p.maxBackends {
 		p.readIdlePool = append(p.readIdlePool, b)
 		p.mu.Unlock()
+		p.releaseReadSlot()
 		return
 	}
 	p.mu.Unlock()
 	b.Close()
+	p.releaseReadSlot()
 }
 
 func (p *TenantPool) dialAndStartup(host, sockDir string, port int, appPass string, clientID uint64) (*BackendConn, error) {
@@ -2472,18 +3698,28 @@ func (p *TenantPool) dialAndStartupCtx(ctx context.Context, host, sockDir string
 		if err != nil {
 			return nil, err
 		}
+	} else if bTLS := p.getBackendTLS(); bTLS != nil {
+		conn, err = dialPGBackendTLS(ctx, conn, host, bTLS)
+		if err != nil {
+			return nil, err
+		}
 	}
 	b := &BackendConn{
 		Conn:          conn,
 		LastClientID:  clientID,
-		PreparedStmts: make(map[string]struct{}),
+		PreparedStmts: NewPreparedStmtLRU(DefaultBackendPreparedStmtCap),
 	}
 
-	startup := BuildStartupMessage(map[string]string{
+	_ = b.Conn.SetDeadline(time.Now().Add(5 * time.Second))
+	startupParams := map[string]string{
 		"user":             p.tenantID,
 		"database":         p.tenantID,
 		"application_name": "air-pooler",
-	})
+	}
+	if len(readTLS) == 0 {
+		startupParams["options"] = "-c idle_in_transaction_session_timeout=60000 -c statement_timeout=30000"
+	}
+	startup := BuildStartupMessage(startupParams)
 	if _, err := b.Conn.Write(startup); err != nil {
 		b.Close()
 		return nil, fmt.Errorf("failed to write startup to backend: %w", err)
@@ -2526,6 +3762,7 @@ func (p *TenantPool) dialAndStartupCtx(ctx context.Context, host, sockDir string
 			}
 		case 'Z':
 			if len(body) > 0 {
+				_ = b.Conn.SetDeadline(time.Time{})
 				return b, nil
 			}
 		case 'E':
@@ -2552,6 +3789,8 @@ func queryLSNBackend(b *BackendConn, sql string) (uint64, bool) {
 	if b == nil {
 		return 0, false
 	}
+	_ = b.Conn.SetDeadline(time.Now().Add(5 * time.Second))
+	defer func() { _ = b.Conn.SetDeadline(time.Time{}) }()
 	if _, err := b.Conn.Write(BuildSimpleQuery(sql)); err != nil {
 		return 0, false
 	}
@@ -2583,6 +3822,11 @@ func queryLSNBackend(b *BackendConn, sql string) (uint64, bool) {
 }
 
 func execSimpleBackend(b *BackendConn, sql string) bool {
+	if b == nil {
+		return false
+	}
+	_ = b.Conn.SetDeadline(time.Now().Add(5 * time.Second))
+	defer func() { _ = b.Conn.SetDeadline(time.Time{}) }()
 	if _, err := b.Conn.Write(BuildSimpleQuery(sql)); err != nil {
 		return false
 	}
@@ -2627,13 +3871,81 @@ func relayUntilReady(b *BackendConn, client io.ReadWriter) (stats relayStats, tx
 }
 
 func relayUntilReadyWithHook(b *BackendConn, client io.ReadWriter, holdCommitBoundary bool, onCommit commitBoundaryHook) (stats relayStats, txStatus byte, hadErr bool, ok bool) {
+	return relayUntilReadyWithHooks(b, client, holdCommitBoundary, onCommit, nil)
+}
+
+type batchSynthTracker struct {
+	steps       []byte
+	synthBefore []int
+	stepIdx     int
+	errored     bool
+}
+
+func (tr *batchSynthTracker) emitPending(w io.Writer) bool {
+	if tr == nil || tr.errored || tr.stepIdx >= len(tr.synthBefore) {
+		return true
+	}
+	cnt := tr.synthBefore[tr.stepIdx]
+	tr.synthBefore[tr.stepIdx] = 0
+	for i := 0; i < cnt; i++ {
+		if _, err := w.Write(BuildPGMessage('1', nil)); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (tr *batchSynthTracker) onBackendMsg(t byte, w io.Writer) bool {
+	if tr == nil || tr.errored {
+		return true
+	}
+	if t == 'E' {
+		tr.errored = true
+		return true
+	}
+	if tr.stepIdx >= len(tr.steps) {
+		return true
+	}
+	cur := tr.steps[tr.stepIdx]
+	completed := false
+	switch cur {
+	case 'P':
+		completed = (t == '1')
+	case 'B':
+		completed = (t == '2')
+	case 'C':
+		completed = (t == '3')
+	case 'D':
+		completed = (t == 'T' || t == 'n')
+	case 'E':
+		completed = (t == 'C' || t == 'I' || t == 's')
+	}
+	if completed {
+		tr.stepIdx++
+		return tr.emitPending(w)
+	}
+	return true
+}
+
+func relayUntilReadyWithHooks(b *BackendConn, client io.ReadWriter, holdCommitBoundary bool, onCommit commitBoundaryHook, onStmtEvent func(msgType byte, body []byte)) (stats relayStats, txStatus byte, hadErr bool, ok bool) {
+	return relayUntilReadyWithAllHooks(b, client, holdCommitBoundary, onCommit, onStmtEvent, nil, nil)
+}
+
+func relayUntilReadyWithAllHooks(b *BackendConn, client io.ReadWriter, holdCommitBoundary bool, onCommit commitBoundaryHook, onStmtEvent func(msgType byte, body []byte), synthTr *batchSynthTracker, onBeforeReady func(byte)) (stats relayStats, txStatus byte, hadErr bool, ok bool) {
+	defer func() { _ = b.Conn.SetReadDeadline(time.Time{}) }()
 	txStatus = 'I'
 	var heldMsgs []byte
 	holding := false
 	sawCommitTag := false
 	sawRollbackTag := false
+	if synthTr != nil {
+		if !synthTr.emitPending(client) {
+			return stats, txStatus, hadErr, false
+		}
+	}
 	for {
-		t, body, err := ReadPGPacket(b.Conn)
+		_ = b.Conn.SetReadDeadline(time.Now().Add(35 * time.Second))
+		t, body, releaseSlab, err := ReadPGPacketSlab(b.Conn)
 		if err != nil {
 			return stats, txStatus, hadErr, false
 		}
@@ -2644,6 +3956,9 @@ func relayUntilReadyWithHook(b *BackendConn, client io.ReadWriter, holdCommitBou
 		}
 		if t == 'E' {
 			hadErr = true
+		}
+		if onStmtEvent != nil && (t == '1' || t == '3' || t == 'C') {
+			onStmtEvent(t, body)
 		}
 		if t == 'C' {
 			tag := parseCommandCompleteTag(body)
@@ -2661,11 +3976,29 @@ func relayUntilReadyWithHook(b *BackendConn, client io.ReadWriter, holdCommitBou
 		}
 
 		msg := BuildPGMessage(t, body)
+		var txByte byte
+		if t == 'Z' && len(body) > 0 {
+			txByte = body[0]
+		}
+		releaseSlab()
+
+		if t == 'Z' && txByte != 0 {
+			txStatus = txByte
+			if onBeforeReady != nil {
+				onBeforeReady(txStatus)
+			}
+		}
+
 		if holding {
 			heldMsgs = append(heldMsgs, msg...)
 		} else {
 			if _, err := client.Write(msg); err != nil {
 				return stats, txStatus, hadErr, false
+			}
+			if synthTr != nil && t != 'Z' {
+				if !synthTr.onBackendMsg(t, client) {
+					return stats, txStatus, hadErr, false
+				}
 			}
 		}
 
@@ -2675,9 +4008,8 @@ func relayUntilReadyWithHook(b *BackendConn, client io.ReadWriter, holdCommitBou
 			}
 			continue
 		}
-		if t == 'Z' && len(body) > 0 {
-			txStatus = body[0]
-			if holdCommitBoundary && onCommit != nil {
+		if t == 'Z' && txByte != 0 {
+			if onCommit != nil {
 				onCommit(b, txStatus, hadErr, sawCommitTag, sawRollbackTag)
 			}
 			if len(heldMsgs) > 0 {
@@ -2695,14 +4027,29 @@ func relayFlushBatch(b *BackendConn, client io.ReadWriter, batch []extMsg) (stat
 }
 
 func relayFlushBatchWithHook(b *BackendConn, client io.ReadWriter, batch []extMsg, holdCommitBoundary bool, onCommit commitBoundaryHook) (stats relayStats, hadErr bool, ok bool) {
+	return relayFlushBatchWithHooks(b, client, batch, holdCommitBoundary, onCommit, nil)
+}
+
+func relayFlushBatchWithHooks(b *BackendConn, client io.ReadWriter, batch []extMsg, holdCommitBoundary bool, onCommit commitBoundaryHook, onStmtEvent func(msgType byte, body []byte)) (stats relayStats, hadErr bool, ok bool) {
+	return relayFlushBatchWithAllHooks(b, client, batch, holdCommitBoundary, onCommit, onStmtEvent, nil)
+}
+
+func relayFlushBatchWithAllHooks(b *BackendConn, client io.ReadWriter, batch []extMsg, holdCommitBoundary bool, onCommit commitBoundaryHook, onStmtEvent func(msgType byte, body []byte), synthTr *batchSynthTracker) (stats relayStats, hadErr bool, ok bool) {
+	defer func() { _ = b.Conn.SetReadDeadline(time.Time{}) }()
 	commitPublished := false
 	sawCommitTag := false
 	sawRollbackTag := false
-	forwardPkt := func() (byte, []byte, bool) {
+	if synthTr != nil {
+		if !synthTr.emitPending(client) {
+			return stats, hadErr, false
+		}
+	}
+	forwardPkt := func() (byte, bool) {
 		for {
-			t, body, err := ReadPGPacket(b.Conn)
+			_ = b.Conn.SetReadDeadline(time.Now().Add(35 * time.Second))
+			t, body, releaseSlab, err := ReadPGPacketSlab(b.Conn)
 			if err != nil {
-				return 0, nil, false
+				return 0, false
 			}
 			stats.bytesOut += uint64(5 + len(body))
 			if t == 'D' {
@@ -2711,6 +4058,9 @@ func relayFlushBatchWithHook(b *BackendConn, client io.ReadWriter, batch []extMs
 			}
 			if t == 'E' {
 				hadErr = true
+			}
+			if onStmtEvent != nil && (t == '1' || t == '3' || t == 'C') {
+				onStmtEvent(t, body)
 			}
 			if t == 'C' {
 				tag := parseCommandCompleteTag(body)
@@ -2724,13 +4074,20 @@ func relayFlushBatchWithHook(b *BackendConn, client io.ReadWriter, batch []extMs
 					sawRollbackTag = true
 				}
 			}
-			if _, err := client.Write(BuildPGMessage(t, body)); err != nil {
-				return 0, nil, false
+			msg := BuildPGMessage(t, body)
+			releaseSlab()
+			if _, err := client.Write(msg); err != nil {
+				return 0, false
+			}
+			if synthTr != nil {
+				if !synthTr.onBackendMsg(t, client) {
+					return 0, false
+				}
 			}
 			if t == 'N' || t == 'S' || t == 'A' {
 				continue
 			}
-			return t, body, true
+			return t, true
 		}
 	}
 
@@ -2740,22 +4097,22 @@ func relayFlushBatchWithHook(b *BackendConn, client io.ReadWriter, batch []extMs
 		}
 		switch m.msgType {
 		case 'P', 'B', 'C':
-			if _, _, ok := forwardPkt(); !ok {
+			if _, ok := forwardPkt(); !ok {
 				return stats, hadErr, false
 			}
 		case 'D':
-			t, _, ok := forwardPkt()
+			t, ok := forwardPkt()
 			if !ok {
 				return stats, hadErr, false
 			}
 			if t == 't' {
-				if _, _, ok := forwardPkt(); !ok {
+				if _, ok := forwardPkt(); !ok {
 					return stats, hadErr, false
 				}
 			}
 		case 'E':
 			for {
-				t, _, ok := forwardPkt()
+				t, ok := forwardPkt()
 				if !ok {
 					return stats, hadErr, false
 				}
@@ -2781,20 +4138,33 @@ func relayFlushBatchWithHook(b *BackendConn, client io.ReadWriter, batch []extMs
 	return stats, hadErr, true
 }
 
+const maxDRRWaitersPerTenant = 256
+
+type globalSlotWaiter struct {
+	ch        chan struct{}
+	cancelled atomic.Bool
+	granted   bool
+}
+
+type drrTenantQueue struct {
+	waiters []*globalSlotWaiter
+	deficit int
+}
+
 // PoolManager is a thread-safe registry of per-tenant TenantPool instances.
 type PoolManager struct {
 	readTLS        *tls.Config
 	maxBackends    int
 	idleTimeoutSec int
 
-	mu                   sync.Mutex
-	readHost             string
-	readSockDir          string
-	readPort             int
-	metering             *MeteringLogger
-	writeGov             *WriteGovernor
-	bufBudget            *BufferBudget
-	sessionBufMaxBytes   int64
+	mu                      sync.Mutex
+	readHost                string
+	readSockDir             string
+	readPort                int
+	metering                *MeteringLogger
+	writeGov                *WriteGovernor
+	bufBudget               *BufferBudget
+	sessionBufMaxBytes      int64
 	sessionBufMaxMsgs       int
 	lazyLSN                 bool
 	tenantRAWEnabled        bool
@@ -2805,6 +4175,9 @@ type PoolManager struct {
 	globalSemMu             sync.Mutex
 	globalSemCond           *sync.Cond
 	activeGlobalBackends    int
+	drrOrder                []string
+	drrQueues               map[string]*drrTenantQueue
+	drrCursor               int
 }
 
 func NewPoolManager(maxBackends, idleTimeoutSec int, readTLS ...*tls.Config) *PoolManager {
@@ -2816,6 +4189,7 @@ func NewPoolManager(maxBackends, idleTimeoutSec int, readTLS ...*tls.Config) *Po
 		idleTimeoutSec:          idleTimeoutSec,
 		singleGatewayWriteOwner: true,
 		pools:                   make(map[string]*TenantPool),
+		drrQueues:               make(map[string]*drrTenantQueue),
 	}
 	manager.peerCount.Store(1)
 	manager.globalSemCond = sync.NewCond(&manager.globalSemMu)
@@ -2829,10 +4203,8 @@ func NewPoolManager(maxBackends, idleTimeoutSec int, readTLS ...*tls.Config) *Po
 func (pm *PoolManager) SetAggregateMaxBackends(limit int) {
 	pm.globalSemMu.Lock()
 	pm.maxAggregateBackends = limit
+	pm.dispatchDRRLocked()
 	pm.globalSemMu.Unlock()
-	if pm.globalSemCond != nil {
-		pm.globalSemCond.Broadcast()
-	}
 }
 
 // SetPeerCount updates the active Gateway instance count used to share the aggregate writer limit.
@@ -2841,9 +4213,9 @@ func (pm *PoolManager) SetPeerCount(n int) {
 		n = 1
 	}
 	pm.peerCount.Store(int32(n))
-	if pm.globalSemCond != nil {
-		pm.globalSemCond.Broadcast()
-	}
+	pm.globalSemMu.Lock()
+	pm.dispatchDRRLocked()
+	pm.globalSemMu.Unlock()
 }
 
 // EffectiveMaxWriterBackends returns this Gateway's share of the aggregate writer backend limit (0 = unlimited).
@@ -2872,62 +4244,157 @@ func (pm *PoolManager) ActiveWriterBackends() int {
 	return pm.activeGlobalBackends
 }
 
-func (pm *PoolManager) acquireGlobalBackendSlot(ctx context.Context) error {
-	limit := pm.EffectiveMaxWriterBackends()
-	if limit <= 0 {
-		pm.globalSemMu.Lock()
+func (pm *PoolManager) effectiveLimitLocked() int {
+	if pm.maxAggregateBackends <= 0 {
+		return 0
+	}
+	peers := int(pm.peerCount.Load())
+	if peers < 1 {
+		peers = 1
+	}
+	curLimit := pm.maxAggregateBackends / peers
+	if curLimit < 1 {
+		curLimit = 1
+	}
+	return curLimit
+}
+
+func (pm *PoolManager) dispatchDRRLocked() {
+	if len(pm.drrOrder) == 0 {
+		return
+	}
+	curLimit := pm.effectiveLimitLocked()
+	for len(pm.drrOrder) > 0 && (curLimit == 0 || pm.activeGlobalBackends < curLimit) {
+		if pm.drrCursor >= len(pm.drrOrder) {
+			pm.drrCursor = 0
+		}
+		tid := pm.drrOrder[pm.drrCursor]
+		q := pm.drrQueues[tid]
+		if q == nil || len(q.waiters) == 0 {
+			delete(pm.drrQueues, tid)
+			pm.drrOrder = append(pm.drrOrder[:pm.drrCursor], pm.drrOrder[pm.drrCursor+1:]...)
+			continue
+		}
+		q.deficit++
+		dispatched := false
+		for q.deficit > 0 && len(q.waiters) > 0 && (curLimit == 0 || pm.activeGlobalBackends < curLimit) {
+			w := q.waiters[0]
+			q.waiters = q.waiters[1:]
+			if w.cancelled.Load() {
+				continue
+			}
+			pm.activeGlobalBackends++
+			q.deficit--
+			w.granted = true
+			close(w.ch)
+			dispatched = true
+		}
+		if len(q.waiters) == 0 {
+			delete(pm.drrQueues, tid)
+			pm.drrOrder = append(pm.drrOrder[:pm.drrCursor], pm.drrOrder[pm.drrCursor+1:]...)
+			continue
+		}
+		pm.drrCursor++
+		if !dispatched && curLimit > 0 && pm.activeGlobalBackends >= curLimit {
+			break
+		}
+	}
+}
+
+func (pm *PoolManager) removeDRRWaiterLocked(tenantID string, target *globalSlotWaiter) {
+	q := pm.drrQueues[tenantID]
+	if q == nil {
+		return
+	}
+	for i, w := range q.waiters {
+		if w == target {
+			q.waiters = append(q.waiters[:i], q.waiters[i+1:]...)
+			break
+		}
+	}
+	if len(q.waiters) == 0 {
+		delete(pm.drrQueues, tenantID)
+		for i, tid := range pm.drrOrder {
+			if tid == tenantID {
+				pm.drrOrder = append(pm.drrOrder[:i], pm.drrOrder[i+1:]...)
+				if pm.drrCursor > i && pm.drrCursor > 0 {
+					pm.drrCursor--
+				}
+				break
+			}
+		}
+	}
+}
+
+func (pm *PoolManager) acquireGlobalBackendSlot(ctx context.Context, tenantID string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	pm.globalSemMu.Lock()
+	curLimit := pm.effectiveLimitLocked()
+	if curLimit == 0 || (pm.activeGlobalBackends < curLimit && len(pm.drrOrder) == 0) {
 		pm.activeGlobalBackends++
 		pm.globalSemMu.Unlock()
 		return nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
+	if pm.drrQueues == nil {
+		pm.drrQueues = make(map[string]*drrTenantQueue)
 	}
-	stopAfter := context.AfterFunc(ctx, func() {
+	q := pm.drrQueues[tenantID]
+	if q == nil {
+		q = &drrTenantQueue{}
+		pm.drrQueues[tenantID] = q
+		pm.drrOrder = append(pm.drrOrder, tenantID)
+	}
+	if len(q.waiters) >= maxDRRWaitersPerTenant {
+		pm.globalSemMu.Unlock()
+		return fmt.Errorf("global slot wait queue full for tenant %s", tenantID)
+	}
+	w := &globalSlotWaiter{ch: make(chan struct{})}
+	q.waiters = append(q.waiters, w)
+	pm.globalSemMu.Unlock()
+
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+
+	select {
+	case <-w.ch:
+		return nil
+	case <-ctx.Done():
+		w.cancelled.Store(true)
 		pm.globalSemMu.Lock()
-		if pm.globalSemCond != nil {
-			pm.globalSemCond.Broadcast()
+		alreadyGranted := w.granted
+		if !alreadyGranted {
+			pm.removeDRRWaiterLocked(tenantID, w)
 		}
 		pm.globalSemMu.Unlock()
-	})
-	defer stopAfter()
-
-	deadline := time.Now().Add(10 * time.Second)
-	pm.globalSemMu.Lock()
-	defer pm.globalSemMu.Unlock()
-	if pm.globalSemCond == nil {
-		pm.globalSemCond = sync.NewCond(&pm.globalSemMu)
-	}
-	for {
+		if alreadyGranted {
+			pm.releaseGlobalBackendSlot()
+		}
+		return ctx.Err()
+	case <-timer.C:
+		w.cancelled.Store(true)
+		pm.globalSemMu.Lock()
+		alreadyGranted := w.granted
+		if !alreadyGranted {
+			pm.removeDRRWaiterLocked(tenantID, w)
+		}
 		peers := int(pm.peerCount.Load())
 		if peers < 1 {
 			peers = 1
 		}
-		if pm.maxAggregateBackends <= 0 {
-			break
+		active := pm.activeGlobalBackends
+		maxAgg := pm.maxAggregateBackends
+		pm.globalSemMu.Unlock()
+		if alreadyGranted {
+			pm.releaseGlobalBackendSlot()
 		}
-		curLimit := pm.maxAggregateBackends / peers
-		if curLimit < 1 {
-			curLimit = 1
-		}
-		if pm.activeGlobalBackends < curLimit {
-			break
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		rem := time.Until(deadline)
-		if rem <= 0 {
-			return fmt.Errorf("aggregate writer backend connection limit reached (%d/%d across %d gateway(s))", pm.activeGlobalBackends, pm.maxAggregateBackends, peers)
-		}
-		timer := time.AfterFunc(rem, func() {
-			pm.globalSemCond.Broadcast()
-		})
-		pm.globalSemCond.Wait()
-		timer.Stop()
+		return fmt.Errorf("aggregate writer backend connection limit reached (%d/%d across %d gateway(s))", active, maxAgg, peers)
 	}
-	pm.activeGlobalBackends++
-	return nil
 }
 
 func (pm *PoolManager) releaseGlobalBackendSlot() {
@@ -2935,10 +4402,20 @@ func (pm *PoolManager) releaseGlobalBackendSlot() {
 	if pm.activeGlobalBackends > 0 {
 		pm.activeGlobalBackends--
 	}
-	cond := pm.globalSemCond
+	pm.dispatchDRRLocked()
 	pm.globalSemMu.Unlock()
-	if cond != nil {
-		cond.Signal()
+}
+
+// UpdateTenantReadEngineLSN updates a tenant pool's cached read-engine LSN from the push stream.
+func (pm *PoolManager) UpdateTenantReadEngineLSN(tenantID string, lsn uint64) {
+	if pm == nil || tenantID == "" || lsn == 0 {
+		return
+	}
+	pm.mu.Lock()
+	p := pm.pools[tenantID]
+	pm.mu.Unlock()
+	if p != nil {
+		p.UpdateReadEngineLSN(lsn)
 	}
 }
 
@@ -3188,7 +4665,13 @@ func relayReadBackendBatch(readConn, clientConn net.Conn, fallbackCap int) (rsta
 	return
 }
 
-func relayReadBackendBatchWithStatus(readConn, clientConn net.Conn, fallbackCap int) (rstats relayStats, txStatus byte, hadErr, streamStarted, snapshotBehind, clientOK bool) {
+func relayReadBackendBatchWithStatus(readConn, clientConn net.Conn, fallbackCap int, onStmtEvent ...func(msgType byte, body []byte)) (rstats relayStats, txStatus byte, hadErr, streamStarted, snapshotBehind, clientOK bool) {
+	rstats, txStatus, hadErr, streamStarted, snapshotBehind, _, clientOK = relayReadBackendBatchWithStatusCancel(readConn, clientConn, fallbackCap, onStmtEvent...)
+	return
+}
+
+func relayReadBackendBatchWithStatusCancel(readConn, clientConn net.Conn, fallbackCap int, onStmtEvent ...func(msgType byte, body []byte)) (rstats relayStats, txStatus byte, hadErr, streamStarted, snapshotBehind, queryCanceled, clientOK bool) {
+	defer func() { _ = readConn.SetReadDeadline(time.Time{}) }()
 	const flushChunkBytes = 64 * 1024
 	if fallbackCap <= 0 {
 		fallbackCap = 1 << 20
@@ -3196,6 +4679,7 @@ func relayReadBackendBatchWithStatus(readConn, clientConn net.Conn, fallbackCap 
 	txStatus = 'I'
 	clientOK = true
 	outBuf := make([]byte, 0, 4096)
+	var stmtEvents []extMsg
 
 	flushOut := func() bool {
 		if len(outBuf) == 0 {
@@ -3211,6 +4695,7 @@ func relayReadBackendBatchWithStatus(readConn, clientConn net.Conn, fallbackCap 
 	}
 
 	for {
+		_ = readConn.SetReadDeadline(time.Now().Add(35 * time.Second))
 		t, b, rerr := ReadPGPacket(readConn)
 		if rerr != nil {
 			hadErr = true
@@ -3223,6 +4708,13 @@ func relayReadBackendBatchWithStatus(readConn, clientConn net.Conn, fallbackCap 
 			hadErr = true
 			if isSnapshotBehindError(b) {
 				snapshotBehind = true
+			}
+			if isQueryCanceledError(b) {
+				queryCanceled = true
+			}
+		case '1', '3', 'C':
+			if len(onStmtEvent) > 0 && onStmtEvent[0] != nil {
+				stmtEvents = append(stmtEvents, extMsg{msgType: t, body: b})
 			}
 		case 'D':
 			rstats.rowsReturned++
@@ -3240,7 +4732,7 @@ func relayReadBackendBatchWithStatus(readConn, clientConn net.Conn, fallbackCap 
 					return
 				}
 			}
-		} else if !hadErr {
+		} else if !hadErr || queryCanceled {
 			outBuf = append(outBuf, msg...)
 			if len(outBuf) >= fallbackCap && t != 'Z' {
 				if !flushOut() {
@@ -3254,8 +4746,13 @@ func relayReadBackendBatchWithStatus(readConn, clientConn net.Conn, fallbackCap 
 		}
 	}
 
-	if hadErr && !streamStarted {
+	if hadErr && !streamStarted && !queryCanceled {
 		return
+	}
+	if len(onStmtEvent) > 0 && onStmtEvent[0] != nil {
+		for _, ev := range stmtEvents {
+			onStmtEvent[0](ev.msgType, ev.body)
+		}
 	}
 	if !flushOut() {
 		return

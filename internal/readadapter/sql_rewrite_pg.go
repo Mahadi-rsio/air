@@ -431,3 +431,142 @@ func rewriteOrderByNulls(sql string) string {
 	}
 	return joinTokens(out)
 }
+
+func rewritePGDollarAndEscapeStrings(sql string) string {
+	if !strings.ContainsAny(sql, "$Ee") {
+		return sql
+	}
+	var out strings.Builder
+	n := len(sql)
+	i := 0
+	for i < n {
+		c := sql[i]
+		if c == '-' && i+1 < n && sql[i+1] == '-' {
+			start := i
+			i += 2
+			for i < n && sql[i] != '\n' {
+				i++
+			}
+			out.WriteString(sql[start:i])
+			continue
+		}
+		if c == '/' && i+1 < n && sql[i+1] == '*' {
+			start := i
+			i += 2
+			depth := 1
+			for i < n && depth > 0 {
+				if sql[i] == '/' && i+1 < n && sql[i+1] == '*' {
+					depth++
+					i += 2
+				} else if sql[i] == '*' && i+1 < n && sql[i+1] == '/' {
+					depth--
+					i += 2
+				} else {
+					i++
+				}
+			}
+			out.WriteString(sql[start:i])
+			continue
+		}
+		if (c == 'E' || c == 'e') && i+1 < n && sql[i+1] == '\'' {
+			isIdentPrev := false
+			if i > 0 {
+				prev := sql[i-1]
+				isIdentPrev = (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_'
+			}
+			if !isIdentPrev {
+				i += 2
+				out.WriteByte('\'')
+				for i < n {
+					if sql[i] == '\\' && i+1 < n {
+						esc := sql[i+1]
+						switch esc {
+						case 'n':
+							out.WriteByte('\n')
+						case 'r':
+							out.WriteByte('\r')
+						case 't':
+							out.WriteByte('\t')
+						case '\'':
+							out.WriteString("''")
+						default:
+							out.WriteByte(esc)
+						}
+						i += 2
+						continue
+					}
+					if sql[i] == '\'' {
+						if i+1 < n && sql[i+1] == '\'' {
+							out.WriteString("''")
+							i += 2
+							continue
+						}
+						i++
+						break
+					}
+					out.WriteByte(sql[i])
+					i++
+				}
+				out.WriteByte('\'')
+				continue
+			}
+		}
+		if c == '\'' {
+			start := i
+			i++
+			for i < n {
+				if sql[i] == '\'' {
+					if i+1 < n && sql[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			out.WriteString(sql[start:i])
+			continue
+		}
+		if c == '"' {
+			start := i
+			i++
+			for i < n {
+				if sql[i] == '"' {
+					if i+1 < n && sql[i+1] == '"' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			out.WriteString(sql[start:i])
+			continue
+		}
+		if c == '$' {
+			tagEnd := i + 1
+			for tagEnd < n && ((sql[tagEnd] >= 'a' && sql[tagEnd] <= 'z') ||
+				(sql[tagEnd] >= 'A' && sql[tagEnd] <= 'Z') ||
+				(sql[tagEnd] >= '0' && sql[tagEnd] <= '9') ||
+				sql[tagEnd] == '_') {
+				tagEnd++
+			}
+			if tagEnd < n && sql[tagEnd] == '$' {
+				tag := sql[i : tagEnd+1]
+				if closeIdx := strings.Index(sql[tagEnd+1:], tag); closeIdx >= 0 {
+					body := sql[tagEnd+1 : tagEnd+1+closeIdx]
+					out.WriteByte('\'')
+					out.WriteString(strings.ReplaceAll(body, "'", "''"))
+					out.WriteByte('\'')
+					i = tagEnd + 1 + closeIdx + len(tag)
+					continue
+				}
+			}
+		}
+		out.WriteByte(c)
+		i++
+	}
+	return out.String()
+}

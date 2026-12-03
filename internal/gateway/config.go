@@ -1,6 +1,10 @@
 package gateway
 
 import (
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,6 +28,10 @@ type Config struct {
 	RequireTLS            bool
 	TLSCertPath           string
 	TLSKeyPath            string
+	AuthMethod            string
+	BackendTLSCA          string
+	BackendTLSCert        string
+	BackendTLSKey         string
 	PoolMode              bool
 	PoolMaxBackends       int
 	PoolIdleTimeoutSec    int
@@ -42,6 +50,7 @@ type Config struct {
 	MeteringDirExplicit   bool
 	BillingEnabled        bool
 	GatewayID             string
+	GatewayNodeID         uint16
 	MeteringMaxFileBytes  int64
 	MeteringMaxSpoolBytes int64
 	MeteringFlushInterval time.Duration
@@ -52,6 +61,11 @@ type Config struct {
 	PeerAdminPort         int
 	PrivateHTTPAddr       string
 	MaxAggregateBackends  int
+
+	// Pre-auth per-IP token bucket rate limiting (P2-3)
+	PreAuthRatePerSec    float64
+	PreAuthBurst         int
+	PreAuthMaxTrackedIPs int
 
 	// Phase 20: Resource-Aware Write Governor
 	WriteGovernorEnabled    bool
@@ -71,6 +85,11 @@ type Config struct {
 	TenantReadAfterWriteEnabled bool
 	// DirectWritesAllowed marks deployments where writes may bypass this Gateway.
 	DirectWritesAllowed bool
+
+	// Metrics cardinality bounds and idle-entry TTL eviction.
+	MetricsMaxTrackedTenants int
+	MetricsMaxTrackedUsers   int
+	MetricsStatsTTL          time.Duration
 }
 
 // DefaultConfig returns a Config initialized with default values.
@@ -81,14 +100,19 @@ func DefaultConfig() Config {
 		MetaPort:                15432,
 		ControlPlaneURL:         "http://127.0.0.1:8080",
 		GRPCAddr:                "127.0.0.1:9090",
+		RequireTLS:              true,
+		AuthMethod:              "scram-sha-256",
 		PoolMode:                true,
 		PoolMaxBackends:         16,
 		PoolIdleTimeoutSec:      300,
 		AuthTimeoutMS:           5000,
-		ClientIdleTimeoutMS:     0,
-		MaxClientConns:          1024,
+		ClientIdleTimeoutMS:     DefaultClientIdleTimeoutMS,
+		MaxClientConns:          16384,
 		MaxTenantClientConns:    128,
 		MaxUserClientConns:      0,
+		PreAuthRatePerSec:       200,
+		PreAuthBurst:            256,
+		PreAuthMaxTrackedIPs:    16384,
 		DiscoveryIntervalMS:     2000,
 		ReadEngineHost:          "127.0.0.1",
 		ReadEnginePort:          5433,
@@ -107,9 +131,30 @@ func DefaultConfig() Config {
 		WriteControllerInterval: 1 * time.Second,
 		WriteBufferGlobalMax:    64 * 1024 * 1024,
 		WriteBufferSessionMax:   8 * 1024 * 1024,
-		WriteAdaptiveEnabled:    false,
-		WriteLazyLSNEnabled:     true,
+		WriteAdaptiveEnabled:     false,
+		WriteLazyLSNEnabled:      true,
+		MetricsMaxTrackedTenants: 4096,
+		MetricsMaxTrackedUsers:   16384,
+		MetricsStatsTTL:          15 * time.Minute,
 	}
+}
+
+// DefaultClientIdleTimeoutMS is the default idle timeout for client connections (5 minutes).
+const DefaultClientIdleTimeoutMS = 300000
+
+// strictSNIBindingEnabled reports whether the SNI tenant must equal the startup tenant
+// (AIR_STRICT_SNI_BINDING, default true).
+func strictSNIBindingEnabled() bool {
+	return envBool("AIR_STRICT_SNI_BINDING", true)
+}
+
+// insecureNoInternalTokenAllowed reports whether AIR_ALLOW_INSECURE_NO_INTERNAL_TOKEN=1|true|yes is set.
+func insecureNoInternalTokenAllowed() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("AIR_ALLOW_INSECURE_NO_INTERNAL_TOKEN"))) {
+	case "1", "true", "yes":
+		return true
+	}
+	return false
 }
 
 func envOr(key, fallback string) string {
@@ -154,6 +199,10 @@ func LoadConfig(args []string) Config {
 	c.RequireTLS = envBool("AIR_REQUIRE_TLS", c.RequireTLS)
 	c.TLSCertPath = envOr("AIR_TLS_CERT", "")
 	c.TLSKeyPath = envOr("AIR_TLS_KEY", "")
+	c.AuthMethod = envOr("AIR_GATEWAY_AUTH_METHOD", c.AuthMethod)
+	c.BackendTLSCA = envOr("AIR_BACKEND_TLS_CA", "")
+	c.BackendTLSCert = envOr("AIR_BACKEND_TLS_CERT", "")
+	c.BackendTLSKey = envOr("AIR_BACKEND_TLS_KEY", "")
 	c.PoolMode = envBool("AIR_POOL_MODE", c.PoolMode)
 	c.PoolMaxBackends = envInt("AIR_POOL_MAX_BACKENDS", c.PoolMaxBackends)
 	c.PoolIdleTimeoutSec = envInt("AIR_POOL_IDLE_TIMEOUT_SEC", c.PoolIdleTimeoutSec)
@@ -179,6 +228,18 @@ func LoadConfig(args []string) Config {
 			c.GatewayID = hn
 		}
 	}
+	if v := strings.TrimSpace(os.Getenv("AIR_GATEWAY_NODE_ID")); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 && parsed <= 0xFFF {
+			c.GatewayNodeID = uint16(parsed)
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("AIR_PREAUTH_RATE_PER_SEC")); v != "" {
+		if parsed, err := strconv.ParseFloat(v, 64); err == nil && parsed >= 0 {
+			c.PreAuthRatePerSec = parsed
+		}
+	}
+	c.PreAuthBurst = envIntMin("AIR_PREAUTH_BURST", c.PreAuthBurst, 0)
+	c.PreAuthMaxTrackedIPs = envIntMin("AIR_PREAUTH_MAX_IPS", c.PreAuthMaxTrackedIPs, 1)
 	if v := os.Getenv("AIR_METERING_MAX_FILE_BYTES"); v != "" {
 		if parsed, err := strconv.ParseInt(v, 10, 64); err == nil && parsed > 0 {
 			c.MeteringMaxFileBytes = parsed
@@ -240,6 +301,13 @@ func LoadConfig(args []string) Config {
 	c.WriteLazyLSNEnabled = envBool("AIR_WRITE_LAZY_LSN_ENABLED", c.WriteLazyLSNEnabled)
 	c.TenantReadAfterWriteEnabled = envBool("AIR_TENANT_READ_AFTER_WRITE_ENABLED", c.TenantReadAfterWriteEnabled)
 	c.DirectWritesAllowed = envBool("AIR_DIRECT_WRITES_ALLOWED", c.DirectWritesAllowed)
+	c.MetricsMaxTrackedTenants = envIntMin("AIR_METRICS_MAX_TRACKED_TENANTS", c.MetricsMaxTrackedTenants, 0)
+	c.MetricsMaxTrackedUsers = envIntMin("AIR_METRICS_MAX_TRACKED_USERS", c.MetricsMaxTrackedUsers, 0)
+	if v := os.Getenv("AIR_METRICS_STATS_TTL"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d >= 0 {
+			c.MetricsStatsTTL = d
+		}
+	}
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -280,6 +348,8 @@ func LoadConfig(args []string) Config {
 			nextStr(&c.TLSKeyPath)
 		case "--require-tls":
 			c.RequireTLS = true
+		case "--no-require-tls":
+			c.RequireTLS = false
 		case "--pool-mode":
 			c.PoolMode = true
 		case "--no-pool-mode":
@@ -359,9 +429,22 @@ func LoadConfig(args []string) Config {
 	if c.MetaDSN == "" {
 		c.MetaDSN = fmt.Sprintf("host=127.0.0.1 port=%d user=postgres dbname=postgres connect_timeout=3", c.MetaPort)
 	}
+	if c.GatewayNodeID == 0 {
+		c.GatewayNodeID = DeriveGatewayNodeID(c.GatewayID, c.GatewayAddr)
+	}
 	c.ControlPlaneURL = strings.TrimRight(c.ControlPlaneURL, "/")
 	c.NormalizeWriteGovernor()
 	return c
+}
+
+// DeriveGatewayNodeID derives a non-zero 12-bit node ID (1..4095) from GatewayID and GatewayAddr.
+func DeriveGatewayNodeID(gatewayID, gatewayAddr string) uint16 {
+	sum := sha256.Sum256([]byte(gatewayID + "@" + gatewayAddr))
+	id := uint16(binary.BigEndian.Uint16(sum[:2]) & 0xFFF)
+	if id == 0 {
+		return 1
+	}
+	return id
 }
 
 // CanOwnTenantWriteWatermark reports whether this Gateway can safely assume all
@@ -425,4 +508,37 @@ func (c Config) Validate() error {
 		return fmt.Errorf("write_buffer_session_max (%d) cannot exceed write_buffer_global_max (%d)", c.WriteBufferSessionMax, c.WriteBufferGlobalMax)
 	}
 	return nil
+}
+
+// BackendTLSConfig constructs a *tls.Config for gateway-to-PG17 connections when
+// BackendTLSCA or BackendTLSCert/BackendTLSKey are configured. Returns (nil, nil) if unconfigured.
+func (c Config) BackendTLSConfig() (*tls.Config, error) {
+	if c.BackendTLSCA == "" && c.BackendTLSCert == "" && c.BackendTLSKey == "" {
+		return nil, nil
+	}
+	if (c.BackendTLSCert == "") != (c.BackendTLSKey == "") {
+		return nil, fmt.Errorf("AIR_BACKEND_TLS_CERT and AIR_BACKEND_TLS_KEY must be set together")
+	}
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+	}
+	if c.BackendTLSCA != "" {
+		caPEM, err := os.ReadFile(c.BackendTLSCA)
+		if err != nil {
+			return nil, fmt.Errorf("read backend TLS CA %q: %w", c.BackendTLSCA, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, fmt.Errorf("invalid PEM in backend TLS CA %q", c.BackendTLSCA)
+		}
+		tlsCfg.RootCAs = pool
+	}
+	if c.BackendTLSCert != "" {
+		cert, err := tls.LoadX509KeyPair(c.BackendTLSCert, c.BackendTLSKey)
+		if err != nil {
+			return nil, fmt.Errorf("load backend TLS client keypair: %w", err)
+		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
+	}
+	return tlsCfg, nil
 }

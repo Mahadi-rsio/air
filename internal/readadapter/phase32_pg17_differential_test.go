@@ -56,7 +56,7 @@ func TestPhase32_RealPG17_DifferentialValidation(t *testing.T) {
 	dsn := pg17DSN()
 	pgConn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
-		t.Fatalf("connect to real PostgreSQL 17.12 (%s): %v", dsn, err)
+		t.Skipf("connect to real PostgreSQL 17.12 (%s) unavailable: %v", dsn, err)
 	}
 	defer pgConn.Close(ctx)
 

@@ -53,6 +53,9 @@ func TestPhase31_RejectUnknownCastsAndRoleChanges(t *testing.T) {
 		t.Fatalf("srv.Start: %v", err)
 	}
 	defer func() { _ = srv.Stop() }()
+	if err := srv.EnsureTenantDB("tenant_p31"); err != nil {
+		t.Fatalf("EnsureTenantDB: %v", err)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

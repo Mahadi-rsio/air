@@ -664,6 +664,19 @@ func (c *TieredCacheBackend) GetPageAtLSN(ctx context.Context, tenantID string, 
 
 	l3Start := time.Now()
 	ch := c.sfGroup.DoChan(ck.sfKey(), func() (any, error) {
+		if pg, ok := c.getL1(ck, syncedLSN); ok {
+			out := make([]byte, len(pg))
+			copy(out, pg)
+			return out, nil
+		}
+		if c.l2Dir != "" {
+			if pg, ok := c.getL2(ck, syncedLSN); ok {
+				c.putL1(ck, pg)
+				out := make([]byte, len(pg))
+				copy(out, pg)
+				return out, nil
+			}
+		}
 		c.l3Fetches.Add(1)
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()

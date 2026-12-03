@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -38,9 +39,23 @@ func NewGRPCServer(cp *ControlPlane, options ...grpc.ServerOption) *grpc.Server 
 	return srv
 }
 
+// InsecureNoInternalTokenAllowed reports whether the explicit dev/test opt-in
+// AIR_ALLOW_INSECURE_NO_INTERNAL_TOKEN=1|true is set. Without it, an empty
+// AIR_INTERNAL_TOKEN fails closed on internal endpoints.
+func InsecureNoInternalTokenAllowed() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("AIR_ALLOW_INSECURE_NO_INTERNAL_TOKEN"))) {
+	case "1", "true", "yes":
+		return true
+	}
+	return false
+}
+
 func (cp *ControlPlane) authorizeGRPCContext(ctx context.Context) error {
 	if cp.internalToken == "" {
-		return nil
+		if InsecureNoInternalTokenAllowed() {
+			return nil
+		}
+		return status.Error(codes.Unauthenticated, "internal token not configured")
 	}
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {

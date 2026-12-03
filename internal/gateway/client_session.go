@@ -14,22 +14,39 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
+var defaultCancelLimiter = NewIPTokenBucketLimiter(50, 64, 16384)
+
 func proxyBidirectional(client, backend net.Conn) {
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(backend, client)
+		buf := getSlab()
+		defer putSlab(buf)
+		_, _ = io.CopyBuffer(backend, client, *buf)
 		_ = backend.Close()
 		_ = client.Close()
 	}()
-	_, _ = io.Copy(client, backend)
+	buf := getSlab()
+	_, _ = io.CopyBuffer(client, backend, *buf)
+	putSlab(buf)
 	_ = backend.Close()
 	_ = client.Close()
 	wg.Wait()
 }
 
 func forwardCancelRequest(client net.Conn, cancelReg *CancelRegistry, cancelRouter *CancelRouter) {
+	var remoteAddr string
+	if ra := client.RemoteAddr(); ra != nil {
+		remoteAddr = ra.String()
+	}
+	if cancelRouter != nil {
+		if !cancelRouter.AllowCancel(remoteAddr) {
+			return
+		}
+	} else if !defaultCancelLimiter.Allow(remoteAddr) {
+		return
+	}
 	var cancelPayload [8]byte
 	if _, err := io.ReadFull(client, cancelPayload[:]); err != nil {
 		return
@@ -47,7 +64,11 @@ func forwardCancelRequest(client net.Conn, cancelReg *CancelRegistry, cancelRout
 	if !ok || target.Port <= 0 {
 		return
 	}
-	sendBackendCancel(target.Host, target.SockDir, target.Port, target.BackendPID, target.BackendSecret, target.TLS)
+	if target.IsPGBackend {
+		sendBackendCancelPG(target.Host, target.SockDir, target.Port, target.BackendPID, target.BackendSecret, target.TLS)
+	} else {
+		sendBackendCancel(target.Host, target.SockDir, target.Port, target.BackendPID, target.BackendSecret, target.TLS)
+	}
 }
 
 // HandleClientConnection handles an accepted PostgreSQL client socket end-to-end:
@@ -127,7 +148,7 @@ func HandleClientConnectionWithLifecycle(
 				metrics.RecordProtocolError()
 				return
 			}
-			conn = tlsConn
+			conn = newPeekableTLSConn(tlsConn)
 			sniHost = sni
 			tlsNegotiated = true
 		} else {
@@ -190,25 +211,15 @@ func HandleClientConnectionWithLifecycle(
 		return
 	}
 
-	if sniHost != "" {
+	if sniHost != "" && strictSNIBindingEnabled() {
 		sniTenant := ParseSNITenant(sniHost)
-		dbTenant := strings.TrimSpace(params["database"])
-		if sniTenant != "" && dbTenant != "" && dbTenant != "postgres" && sniTenant != dbTenant {
+		if sniTenant != "" && sniTenant != startupTenant {
 			metrics.RecordAuthFailure()
 			_, _ = conn.Write(BuildErrorResponse("FATAL", "28000",
-				fmt.Sprintf("SNI tenant (%s) does not match StartupMessage database (%s)", sniTenant, dbTenant)))
+				fmt.Sprintf("SNI tenant (%s) does not match StartupMessage tenant (%s)", sniTenant, startupTenant)))
 			return
 		}
 	}
-
-	if err := metrics.TryAcquireTenantUser(startupTenant, reqUser); err != nil {
-		_, _ = conn.Write(BuildErrorResponse("FATAL", "53300", err.Error()))
-		return
-	}
-	var releaseTenantOnce sync.Once
-	defer releaseTenantOnce.Do(func() {
-		metrics.ReleaseTenantUser(startupTenant, reqUser)
-	})
 
 	var route TenantRoute
 	var rpcCode codes.Code
@@ -219,20 +230,16 @@ func HandleClientConnectionWithLifecycle(
 		route, rpcCode, err = discovery.ResolveTenant(startupTenant)
 	}
 	if err != nil {
-		sqlstate := "08006"
-		switch rpcCode {
-		case codes.NotFound:
-			sqlstate = "3D000"
-		case codes.Unavailable, codes.DeadlineExceeded:
-			sqlstate = "57P03"
-		}
+		metrics.RecordAuthFailure()
 		log.Printf("[air-gateway] routing failed tenant=%s grpc_code=%v err=%v", startupTenant, rpcCode, err)
-		_, _ = conn.Write(BuildErrorResponse("FATAL", sqlstate, fmt.Sprintf("tenant database %q unavailable: %v", startupTenant, err)))
+		_, _ = conn.Write(BuildErrorResponse("FATAL", "28000", "authentication failed"))
 		return
 	}
 	canServeSuspended := cfg.PoolMode && route.State == "SUSPENDED"
 	if !canServeSuspended && (route.State != "ACTIVE" || route.Port <= 0) {
-		_, _ = conn.Write(BuildErrorResponse("FATAL", "57P03", fmt.Sprintf("tenant database %q is in state %s", startupTenant, route.State)))
+		metrics.RecordAuthFailure()
+		log.Printf("[air-gateway] tenant unavailable tenant=%s state=%s port=%d", startupTenant, route.State, route.Port)
+		_, _ = conn.Write(BuildErrorResponse("FATAL", "28000", "authentication failed"))
 		return
 	}
 
@@ -240,15 +247,43 @@ func HandleClientConnectionWithLifecycle(
 		discovery.TouchActivity(startupTenant)
 	}
 
+	acquired := false
+	var releaseTenantOnce sync.Once
+	defer func() {
+		if acquired {
+			releaseTenantOnce.Do(func() {
+				metrics.ReleaseTenantUser(startupTenant, reqUser)
+			})
+		}
+	}()
+
 	if cfg.PoolMode {
 		pool := pools.GetOrCreate(route, func() (TenantRoute, error) {
 			return discovery.WakeTenant(startupTenant)
 		})
-		pool.ServeClient(conn, reqUser, route.AppPassword, func() {
+		if cfg.AuthMethod != "" {
+			pool.SetAuthMethod(cfg.AuthMethod)
+		}
+		if bTLS, bErr := cfg.BackendTLSConfig(); bErr == nil && bTLS != nil {
+			pool.SetBackendTLS(bTLS)
+		}
+		pool.ServeClientWithPostAuth(conn, reqUser, route.AppPassword, func() {
 			discovery.TouchActivity(startupTenant)
-		}, metrics, cancelReg, cfg.ClientIdleTimeoutMS)
+		}, metrics, cancelReg, cfg.ClientIdleTimeoutMS, func() error {
+			if err := metrics.TryAcquireTenantUser(startupTenant, reqUser); err != nil {
+				return err
+			}
+			acquired = true
+			return nil
+		})
 		return
 	}
+
+	if err := metrics.TryAcquireTenantUser(startupTenant, reqUser); err != nil {
+		_, _ = conn.Write(BuildErrorResponse("FATAL", "53300", err.Error()))
+		return
+	}
+	acquired = true
 
 	_ = conn.SetDeadline(time.Time{})
 	backend, err := dialBackendSocket(route.Host, route.SockDir, route.Port)
@@ -256,6 +291,14 @@ func HandleClientConnectionWithLifecycle(
 		discovery.EvictCache(startupTenant)
 		_, _ = conn.Write(BuildErrorResponse("FATAL", "08006", "failed to dial cell backend"))
 		return
+	}
+	if bTLS, bErr := cfg.BackendTLSConfig(); bErr == nil && bTLS != nil {
+		backend, err = dialPGBackendTLS(context.Background(), backend, route.Host, bTLS)
+		if err != nil {
+			discovery.EvictCache(startupTenant)
+			_, _ = conn.Write(BuildErrorResponse("FATAL", "08006", "failed to negotiate TLS with cell backend"))
+			return
+		}
 	}
 	defer backend.Close()
 

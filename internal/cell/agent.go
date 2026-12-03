@@ -3,11 +3,18 @@ package cell
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log"
+	"math/big"
 	"net"
 	"os"
 	"os/exec"
@@ -489,6 +496,18 @@ supautils.restrict_extension_versions = 'error'
 	if listenAddr == "" {
 		listenAddr = "127.0.0.1"
 	}
+	sslCert, sslKey, err := ensureServerTLS(pgData)
+	if err != nil {
+		return fmt.Errorf("server tls: %w", err)
+	}
+	sslCAFile := strings.TrimSpace(os.Getenv("AIR_PG_SSL_CA_FILE"))
+	sslCAConf := ""
+	if sslCAFile != "" {
+		if _, err := os.Stat(sslCAFile); err != nil {
+			return fmt.Errorf("AIR_PG_SSL_CA_FILE stat: %w", err)
+		}
+		sslCAConf = fmt.Sprintf("ssl_ca_file = '%s'\n", sslCAFile)
+	}
 	conf := fmt.Sprintf(`listen_addresses = '%s'
 port = %d
 unix_socket_directories = '%s'
@@ -499,14 +518,19 @@ work_mem = 4MB
 maintenance_work_mem = 16MB
 temp_file_limit = 32MB
 password_encryption = 'scram-sha-256'
+idle_in_transaction_session_timeout = 60000
+statement_timeout = 30000
 wal_level = replica
 min_wal_size = 32MB
 %sarchive_mode = on
 archive_command = 'cp %%p %s/%%f'
-ssl = off
+ssl = on
+ssl_cert_file = '%s'
+ssl_key_file = '%s'
+%sssl_min_protocol_version = 'TLSv1.2'
 logging_collector = off
 shared_preload_libraries = '%s'
-%s%s`, listenAddr, port, sockDir, summarizeLine, walSpoolDir, sharedLibs, supautilsConf, smgrConf)
+%s%s`, listenAddr, port, sockDir, summarizeLine, walSpoolDir, sslCert, sslKey, sslCAConf, sharedLibs, supautilsConf, smgrConf)
 	if err := os.WriteFile(filepath.Join(pgData, "postgresql.conf"), []byte(conf), 0o600); err != nil {
 		return err
 	}
@@ -517,23 +541,93 @@ shared_preload_libraries = '%s'
 		hbaHost4 = "0.0.0.0/0"
 		hbaHost6 = "::/0"
 	}
+	hostType := "host"
+	authOpts := ""
+	if sslCAFile != "" {
+		hostType = "hostssl"
+		authOpts = " clientcert=verify-ca"
+	}
 	hba := fmt.Sprintf(`
 local   all             postgres                                trust
 local   replication     postgres                                trust
 local   all             %s                                      password
-host    all             postgres        %s            reject
-host    all             postgres        %s            reject
-host    all             all             %s            scram-sha-256
-host    all             all             %s            scram-sha-256
-host    replication     postgres        %s            reject
-host    replication     postgres        %s            reject
-host    replication     all             %s            scram-sha-256
-host    replication     all             %s            scram-sha-256
-`, tenantID, hbaHost4, hbaHost6, hbaHost4, hbaHost6, hbaHost4, hbaHost6, hbaHost4, hbaHost6)
+%s      all             postgres        %s            reject
+%s      all             postgres        %s            reject
+%s      all             all             %s            scram-sha-256%s
+%s      all             all             %s            scram-sha-256%s
+%s      replication     postgres        %s            reject
+%s      replication     postgres        %s            reject
+%s      replication     all             %s            scram-sha-256%s
+%s      replication     all             %s            scram-sha-256%s
+`, tenantID,
+		hostType, hbaHost4, hostType, hbaHost6,
+		hostType, hbaHost4, authOpts, hostType, hbaHost6, authOpts,
+		hostType, hbaHost4, hostType, hbaHost6,
+		hostType, hbaHost4, authOpts, hostType, hbaHost6, authOpts)
 	if err := os.WriteFile(filepath.Join(pgData, "pg_hba.conf"), []byte(strings.TrimSpace(hba)+"\n"), 0o600); err != nil {
 		return err
 	}
 	return os.Chmod(pgData, 0o700)
+}
+
+// ensureServerTLS returns the server certificate/key paths for PostgreSQL ssl=on.
+// AIR_PG_SSL_CERT_FILE and AIR_PG_SSL_KEY_FILE (both required together) select an
+// operator-provisioned pair; otherwise a self-signed pair is generated once in pgData.
+func ensureServerTLS(pgData string) (certPath, keyPath string, err error) {
+	certPath = strings.TrimSpace(os.Getenv("AIR_PG_SSL_CERT_FILE"))
+	keyPath = strings.TrimSpace(os.Getenv("AIR_PG_SSL_KEY_FILE"))
+	if (certPath == "") != (keyPath == "") {
+		return "", "", errors.New("AIR_PG_SSL_CERT_FILE and AIR_PG_SSL_KEY_FILE must be set together")
+	}
+	if certPath != "" {
+		for _, p := range []string{certPath, keyPath} {
+			if _, err := os.Stat(p); err != nil {
+				return "", "", err
+			}
+		}
+		return certPath, keyPath, nil
+	}
+	certPath = filepath.Join(pgData, "server.crt")
+	keyPath = filepath.Join(pgData, "server.key")
+	if _, e1 := os.Stat(certPath); e1 == nil {
+		if _, e2 := os.Stat(keyPath); e2 == nil {
+			return certPath, keyPath, nil
+		}
+	}
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return "", "", err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 126))
+	if err != nil {
+		return "", "", err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: "air-pg"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().AddDate(10, 0, 0),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              []string{"localhost"},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		return "", "", err
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		return "", "", err
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		return "", "", err
+	}
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+		return "", "", err
+	}
+	return certPath, keyPath, nil
 }
 
 // StartOrAdoptTenant acquires flock, starts PG17 if not running (or verifies running identity), and records pidmeta.
