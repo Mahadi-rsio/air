@@ -2,13 +2,78 @@ package pageserver
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 )
+
+func TestMain(m *testing.M) {
+	if os.Getenv("AIR_BENCH_WALREDO_HELPER") == "1" {
+		runBenchWALRedoHelper()
+		return
+	}
+	os.Exit(m.Run())
+}
+
+func runBenchWALRedoHelper() {
+	persistent := os.Getenv("AIR_BENCH_WALREDO_PERSISTENT") == "1"
+	failOnceFile := os.Getenv("AIR_BENCH_WALREDO_FAIL_ONCE_FILE")
+	sleepMs := os.Getenv("AIR_BENCH_WALREDO_SLEEP_MS")
+	for {
+		var keyBuf [24]byte
+		if _, err := io.ReadFull(os.Stdin, keyBuf[:]); err != nil {
+			return
+		}
+		var hasBase [1]byte
+		if _, err := io.ReadFull(os.Stdin, hasBase[:]); err != nil {
+			return
+		}
+		page := make([]byte, PageSize)
+		if hasBase[0] == 1 {
+			if _, err := io.ReadFull(os.Stdin, page); err != nil {
+				return
+			}
+		}
+		var cntBuf [4]byte
+		if _, err := io.ReadFull(os.Stdin, cntBuf[:]); err != nil {
+			return
+		}
+		cnt := binary.LittleEndian.Uint32(cntBuf[:])
+		for i := uint32(0); i < cnt; i++ {
+			if _, err := io.ReadFull(os.Stdin, cntBuf[:]); err != nil {
+				return
+			}
+			rlen := binary.LittleEndian.Uint32(cntBuf[:])
+			rec := make([]byte, rlen)
+			if _, err := io.ReadFull(os.Stdin, rec); err != nil {
+				return
+			}
+			if len(rec) > 0 {
+				page[int(i)%PageSize] ^= rec[0]
+			}
+		}
+		if failOnceFile != "" {
+			if _, err := os.Stat(failOnceFile); err == nil {
+				_ = os.Remove(failOnceFile)
+				os.Exit(1)
+			}
+		}
+		if sleepMs == "500" {
+			time.Sleep(500 * time.Millisecond)
+		}
+		if _, err := os.Stdout.Write(page); err != nil {
+			return
+		}
+		if !persistent {
+			return
+		}
+	}
+}
 
 func TestWALRedoPoolPersistenceAndBatch(t *testing.T) {
 	exe, err := os.Executable()

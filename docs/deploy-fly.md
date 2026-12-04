@@ -284,3 +284,53 @@ SELECT * FROM accounts;
 - **Monitoring & Metrics**:
   - Prometheus metrics: `http://127.0.0.1:8081/metrics` (Requires `Authorization: Bearer $AIR_INTERNAL_TOKEN`).
   - Real-time JSON pool and query stats: `http://127.0.0.1:8081/internal/v1/metrics`.
+
+---
+
+## 8. HTTPS Admin API, Auth & Billing Integration
+
+`deploy/fly/fly.gateway.toml` exposes the authenticated admin HTTP listener (`AIR_GATEWAY_PRIVATE_HTTP_ADDR = "[::]:8082"`) on public HTTPS port `443` (`handlers = ["tls", "http"]`), allowing backend services and Cloudflare Workers to provision and manage databases directly without `fly proxy`.
+
+All routes except `/healthz` and `/readyz` require `Authorization: Bearer <AIR_INTERNAL_TOKEN>` (or `X-Air-Internal-Token: <AIR_INTERNAL_TOKEN>`).
+
+### Provision & Manage Databases via HTTPS
+```bash
+# Create a database linked to an auth user/org (account_id)
+curl -X POST https://air-pg-gateway.fly.dev/v1/databases \
+  -H "Authorization: Bearer $AIR_INTERNAL_TOKEN" \
+  -H "Idempotency-Key: req-create-my_app_db-1" \
+  -H "Content-Type: application/json" \
+  -d '{"tenant_id":"my_app_db","account_id":"user_123"}'
+
+# List databases for a specific account_id
+curl -H "Authorization: Bearer $AIR_INTERNAL_TOKEN" \
+  "https://air-pg-gateway.fly.dev/v1/databases?account_id=user_123"
+
+# Get or delete a database
+curl -H "Authorization: Bearer $AIR_INTERNAL_TOKEN" \
+  https://air-pg-gateway.fly.dev/v1/databases/my_app_db
+
+curl -X DELETE -H "Authorization: Bearer $AIR_INTERNAL_TOKEN" \
+  https://air-pg-gateway.fly.dev/v1/databases/my_app_db
+```
+
+> **PostgreSQL Client Connections**: Connect clients using the gateway's dedicated IPv4 (`postgresql://<user>:<password>@<GATEWAY_IPV4>:5432/<tenant_id>?sslmode=require`) rather than `air-pg-gateway.fly.dev:5432` to avoid SNI tenant mismatch.
+
+### Linking Auth Users & Billing Metering
+- **Auth ownership**: Pass your auth server's user/organization ID as `account_id` when calling `POST /v1/databases`. AIR stores `(tenant_id, account_id)` in `clusters`.
+- **Billing rollup**: The gateway flushes per-tenant usage (`storage_bytes`, `bandwidth_bytes`, `read_queries`, `write_queries`, `query_time_us`, `cpu_time_us`, `peak_ram_bytes`) into `tenant_usage` in the shared metadata DB (`AIR_META_DSN`). Aggregate per user with:
+  ```sql
+  SELECT
+    c.account_id,
+    SUM(u.storage_bytes)   AS storage_bytes,
+    SUM(u.bandwidth_bytes) AS bandwidth_bytes,
+    SUM(u.read_queries)    AS read_queries,
+    SUM(u.write_queries)   AS write_queries,
+    SUM(u.query_time_us)   AS query_time_us,
+    SUM(u.cpu_time_us)     AS cpu_time_us,
+    MAX(u.peak_ram_bytes)  AS peak_ram_bytes
+  FROM clusters c
+  JOIN tenant_usage u ON u.tenant_id = c.tenant_id
+  WHERE c.account_id = $1
+  GROUP BY c.account_id;
+  ```
