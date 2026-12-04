@@ -23,6 +23,7 @@ primary_region = "sin"
   AIR_REQUIRE_TLS = "true"
   AIR_POOL_MAX_BACKENDS = "8"
   AIR_MAX_AGGREGATE_BACKENDS = "12"
+  AIR_MAX_TENANT_CLIENT_CONNS = "10000"
   AIR_BILLING_ENABLED = "true"
   AIR_METERING_LOG_DIR = "/var/lib/air-gateway/metering"
   AIR_METERING_MAX_SPOOL_BYTES = "268435456"
@@ -53,6 +54,11 @@ primary_region = "sin"
 
   [[services.ports]]
     port = 5432
+
+  [services.concurrency]
+    type = "connections"
+    hard_limit = 16384
+    soft_limit = 12000
 
 [[services]]
   protocol = "tcp"

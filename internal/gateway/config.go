@@ -108,7 +108,7 @@ func DefaultConfig() Config {
 		AuthTimeoutMS:           5000,
 		ClientIdleTimeoutMS:     DefaultClientIdleTimeoutMS,
 		MaxClientConns:          16384,
-		MaxTenantClientConns:    128,
+		MaxTenantClientConns:    10000,
 		MaxUserClientConns:      0,
 		PreAuthRatePerSec:       200,
 		PreAuthBurst:            256,
