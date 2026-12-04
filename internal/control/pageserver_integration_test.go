@@ -17,12 +17,67 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+func setupControlPageserverEnv(t *testing.T, evictOnSuspend bool) (string, *crypto.EnvelopeKMS, *cell.Agent, *ControlPlane, *pageserver.Pageserver) {
+	t.Helper()
+	if _, err := os.Stat("/usr/lib/postgresql/17/bin/postgres"); err != nil {
+		t.Skip("PostgreSQL 17 binaries not installed")
+	}
+	ctx := context.Background()
+	tmpDir, err := os.MkdirTemp("/tmp", "air-ps-int-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+
+	kms, err := crypto.NewEnvelopeKMS()
+	if err != nil {
+		t.Fatalf("NewEnvelopeKMS: %v", err)
+	}
+	ag, err := cell.NewAgent(filepath.Join(tmpDir, "vol"), "/usr/lib/postgresql/17/bin", kms)
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	t.Cleanup(func() { ag.Close() })
+
+	cp, err := NewControlPlaneWithConfig(ctx, ControlPlaneConfig{
+		MetaDir:        filepath.Join(tmpDir, "meta"),
+		PGBinDir:       "/usr/lib/postgresql/17/bin",
+		MetaPort:       freeTCPPort(t),
+		Agent:          ag,
+		KMS:            kms,
+		EvictOnSuspend: evictOnSuspend,
+		InternalToken:  "test-internal-tok",
+	})
+	if err != nil {
+		t.Fatalf("NewControlPlaneWithConfig: %v", err)
+	}
+	t.Cleanup(func() { cp.Close() })
+
+	ps, err := pageserver.New(pageserver.Config{
+		SocketPath:    filepath.Join(tmpDir, "ps.sock"),
+		LayerDir:      filepath.Join(tmpDir, "ps_layers"),
+		CacheDir:      filepath.Join(tmpDir, "ps_cache"),
+		CacheMaxBytes: 32 * 1024 * 1024,
+		KMS:           kms,
+	})
+	if err != nil {
+		t.Fatalf("pageserver.New: %v", err)
+	}
+	if err := ps.Start(ctx); err != nil {
+		t.Fatalf("ps.Start: %v", err)
+	}
+	t.Cleanup(func() { ps.Close() })
+	cp.SetPageserver(ps)
+
+	return tmpDir, kms, ag, cp, ps
+}
+
 func TestProvisionReplaysTenantCatalogFromBootstrap(t *testing.T) {
 	// The fixture's gRPC listener is local to the test and uses plaintext.
 	t.Setenv("AIR_MESH_TLS_CA", "")
 	t.Setenv("AIR_MESH_TLS_CERT", "")
 	t.Setenv("AIR_MESH_TLS_KEY", "")
-	tmpDir, _, ag, cp, ps := setupPhase12Env(t, nil, false)
+	tmpDir, _, ag, cp, ps := setupControlPageserverEnv(t, false)
 	ag.SetPageserverConfig(true, filepath.Join(tmpDir, "ps.sock"), 64)
 	if !ag.HasAirSmgr() {
 		t.Skip("patched PostgreSQL 17 with air_smgr is required")

@@ -10,6 +10,55 @@ import (
 	"testing"
 )
 
+func buildTestWALRecord(rmid, info uint8, xid uint32, key Key, mainData, blkData []byte) []byte {
+	var blkHdr []byte
+	blkHdr = append(blkHdr, 0) // block_id = 0
+	flags := uint8(BkpBlockForkMask & key.ForkNum)
+	if len(blkData) > 0 {
+		flags |= BkpBlockHasData
+	}
+	blkHdr = append(blkHdr, flags)
+	if len(blkData) > 0 {
+		var lenBuf [2]byte
+		binary.LittleEndian.PutUint16(lenBuf[:], uint16(len(blkData)))
+		blkHdr = append(blkHdr, lenBuf[:]...)
+	}
+	var relBuf [12]byte
+	binary.LittleEndian.PutUint32(relBuf[0:4], key.SpcOID)
+	binary.LittleEndian.PutUint32(relBuf[4:8], key.DbOID)
+	binary.LittleEndian.PutUint32(relBuf[8:12], key.RelNumber)
+	blkHdr = append(blkHdr, relBuf[:]...)
+	var blkNumBuf [4]byte
+	binary.LittleEndian.PutUint32(blkNumBuf[:], key.BlockNum)
+	blkHdr = append(blkHdr, blkNumBuf[:]...)
+
+	var dataHdr []byte
+	if len(mainData) < 256 {
+		dataHdr = []byte{XLRBlockIDDataShort, byte(len(mainData))}
+	} else {
+		dataHdr = make([]byte, 5)
+		dataHdr[0] = XLRBlockIDDataLong
+		binary.LittleEndian.PutUint32(dataHdr[1:5], uint32(len(mainData)))
+	}
+
+	totLen := SizeOfXLogRecord + len(blkHdr) + len(dataHdr) + len(blkData) + len(mainData)
+	raw := make([]byte, totLen)
+	binary.LittleEndian.PutUint32(raw[0:4], uint32(totLen))
+	binary.LittleEndian.PutUint32(raw[4:8], xid)
+	raw[16] = info
+	raw[17] = rmid
+
+	off := SizeOfXLogRecord
+	copy(raw[off:], blkHdr)
+	off += len(blkHdr)
+	copy(raw[off:], dataHdr)
+	off += len(dataHdr)
+	copy(raw[off:], blkData)
+	off += len(blkData)
+	copy(raw[off:], mainData)
+	return raw
+}
+
 func buildReproHeapHotUpdateWAL(xid uint32, key Key, oldOff, newOff uint16, payload []byte) []byte {
 	// xl_heap_update: old_xmax(4) + old_offnum(2) + old_infobits_set(1) + flags(1) + new_xmax(4) + new_offnum(2) = 14B
 	mainData := make([]byte, 14)
