@@ -22,6 +22,7 @@ type Config struct {
 	Region                 string
 	InternalToken          string
 	Mode                   string
+	TargetType             string
 	AutoAddEnabled         bool
 	AutoRemoveEnabled      bool
 	BaselineMachineID      string
@@ -32,11 +33,14 @@ type Config struct {
 	ScaleInCooldown        time.Duration
 	HighConnUtilPct        float64
 	LowConnUtilPct         float64
+	HighMemUtilPct         float64
+	LowMemUtilPct          float64
 	MinSpareConns          int
 	BurstCPUKind           string
 	BurstCPUs              int
 	BurstMemoryMB          int
 	BurstVolumeSizeGB      int
+	BurstMountPath         string
 	DrainTimeout           time.Duration
 	ReadinessMaxAttempts   int
 	ReadinessRetryInterval time.Duration
@@ -46,6 +50,7 @@ type Config struct {
 	GatewayTLSCAPath       string
 	StateDir               string
 	HTTPAddr               string
+	SocketAddr             string
 	TickInterval           time.Duration
 	FlyAPITimeout          time.Duration
 }
@@ -57,6 +62,7 @@ func DefaultConfig() Config {
 		FlyAPIBase:             "https://api.machines.dev/v1",
 		Region:                 "sin",
 		Mode:                   ModeDecisionOnly,
+		TargetType:             "gateway",
 		AutoAddEnabled:         true,
 		AutoRemoveEnabled:      false,
 		MaxReplicas:            2,
@@ -66,11 +72,14 @@ func DefaultConfig() Config {
 		ScaleInCooldown:        600 * time.Second,
 		HighConnUtilPct:        75,
 		LowConnUtilPct:         25,
+		HighMemUtilPct:         0,
+		LowMemUtilPct:          0,
 		MinSpareConns:          64,
 		BurstCPUKind:           "shared",
 		BurstCPUs:              4,
 		BurstMemoryMB:          1024,
 		BurstVolumeSizeGB:      1,
+		BurstMountPath:         "/var/lib/air-gateway",
 		DrainTimeout:           30 * time.Second,
 		ReadinessMaxAttempts:   8,
 		ReadinessRetryInterval: 1500 * time.Millisecond,
@@ -79,6 +88,7 @@ func DefaultConfig() Config {
 		GatewayTLSServerName:   "air-pg-gateway.fly.dev",
 		StateDir:               "/var/lib/air-autoscaler",
 		HTTPAddr:               "[::]:8080",
+		SocketAddr:             "[::]:8081",
 		TickInterval:           60 * time.Second,
 		FlyAPITimeout:          15 * time.Second,
 	}
@@ -126,10 +136,16 @@ func LoadConfig() Config {
 	c.InternalToken = envStr("AIR_INTERNAL_TOKEN", "")
 
 	mode := strings.ToLower(envStr("AUTOSCALER_MODE", c.Mode))
+	c.Mode = ModeDecisionOnly
 	if mode == ModeEnforce {
 		c.Mode = ModeEnforce
+	}
+
+	targetType := strings.ToLower(envStr("AUTOSCALER_TARGET_TYPE", c.TargetType))
+	if targetType == "server" {
+		c.TargetType = "server"
 	} else {
-		c.Mode = ModeDecisionOnly
+		c.TargetType = "gateway"
 	}
 
 	c.AutoAddEnabled = envBool("AUTO_ADD_ENABLED", c.AutoAddEnabled)
@@ -142,11 +158,18 @@ func LoadConfig() Config {
 	c.ScaleInCooldown = time.Duration(envInt("SCALE_IN_COOLDOWN_SEC", int(c.ScaleInCooldown.Seconds()), 0)) * time.Second
 	c.HighConnUtilPct = envFloat("HIGH_CONN_UTIL_PCT", c.HighConnUtilPct)
 	c.LowConnUtilPct = envFloat("LOW_CONN_UTIL_PCT", c.LowConnUtilPct)
+	c.HighMemUtilPct = envFloat("HIGH_MEM_UTIL_PCT", c.HighMemUtilPct)
+	c.LowMemUtilPct = envFloat("LOW_MEM_UTIL_PCT", c.LowMemUtilPct)
 	c.MinSpareConns = envInt("MIN_SPARE_CONNS", c.MinSpareConns, 0)
 	c.BurstCPUKind = envStr("BURST_CPU_KIND", c.BurstCPUKind)
 	c.BurstCPUs = envInt("BURST_CPUS", c.BurstCPUs, 1)
 	c.BurstMemoryMB = envInt("BURST_MEMORY_MB", c.BurstMemoryMB, 256)
 	c.BurstVolumeSizeGB = envInt("BURST_VOLUME_SIZE_GB", c.BurstVolumeSizeGB, 1)
+	defaultMount := "/var/lib/air-gateway"
+	if c.TargetType == "server" {
+		defaultMount = "/var/lib/air"
+	}
+	c.BurstMountPath = envStr("BURST_VOLUME_MOUNT_PATH", defaultMount)
 	c.DrainTimeout = time.Duration(envInt("DRAIN_TIMEOUT_MS", int(c.DrainTimeout.Milliseconds()), 1000)) * time.Millisecond
 	c.ReadinessMaxAttempts = envInt("READINESS_MAX_ATTEMPTS", c.ReadinessMaxAttempts, 1)
 	c.ReadinessRetryInterval = time.Duration(envInt("READINESS_RETRY_MS", int(c.ReadinessRetryInterval.Milliseconds()), 0)) * time.Millisecond
@@ -156,6 +179,7 @@ func LoadConfig() Config {
 	c.GatewayTLSCAPath = envStr("AIR_GATEWAY_TLS_CA", "")
 	c.StateDir = envStr("AUTOSCALER_STATE_DIR", c.StateDir)
 	c.HTTPAddr = envStr("AUTOSCALER_HTTP_ADDR", c.HTTPAddr)
+	c.SocketAddr = envStr("AUTOSCALER_SOCKET_ADDR", c.SocketAddr)
 	c.TickInterval = time.Duration(envInt("AUTOSCALER_TICK_INTERVAL_SEC", int(c.TickInterval.Seconds()), 1)) * time.Second
 	c.FlyAPITimeout = time.Duration(envInt("FLY_API_TIMEOUT_MS", int(c.FlyAPITimeout.Milliseconds()), 500)) * time.Millisecond
 	return c

@@ -281,6 +281,20 @@ func NewControlPlaneWithConfig(ctx context.Context, cfg ControlPlaneConfig) (*Co
 	return cp, nil
 }
 
+// effectiveBackendHost returns the reachable host address for PG clusters running on this server instance.
+// On Fly Machines, each machine has a unique 6PN DNS name "<machine_id>.vm.<app_name>.internal".
+func (cp *ControlPlane) effectiveBackendHost() string {
+	if mid := strings.TrimSpace(os.Getenv("FLY_MACHINE_ID")); mid != "" {
+		if app := strings.TrimSpace(os.Getenv("FLY_APP_NAME")); app != "" {
+			return mid + ".vm." + app + ".internal"
+		}
+	}
+	if cp.backendHost != "" {
+		return cp.backendHost
+	}
+	return "127.0.0.1"
+}
+
 func (cp *ControlPlane) SetFaultHook(fn func(stage string) error) {
 	cp.provMu.Lock()
 	cp.faultHook = fn
@@ -762,21 +776,23 @@ func (cp *ControlPlane) ProvisionDatabase(ctx context.Context, accountID, idempo
 	}
 	defer tx.Rollback(ctx)
 
+	host := cp.effectiveBackendHost()
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO clusters (tenant_id, generation, lifecycle_seq, account_id, state, direct_port, system_identifier, fencing_epoch, app_password_enc, wrapped_dek)
-		VALUES ($1, $2, 1, $3, 'ACTIVE', $4, $5, $6, $7, $8)
+		INSERT INTO clusters (tenant_id, generation, lifecycle_seq, account_id, state, direct_port, backend_host, system_identifier, fencing_epoch, app_password_enc, wrapped_dek)
+		VALUES ($1, $2, 1, $3, 'ACTIVE', $4, $5, $6, $7, $8, $9)
 		ON CONFLICT (tenant_id) DO UPDATE SET
 			generation = EXCLUDED.generation,
 			lifecycle_seq = clusters.lifecycle_seq + 1,
 			account_id = EXCLUDED.account_id,
 			state = 'ACTIVE',
 			direct_port = EXCLUDED.direct_port,
+			backend_host = EXCLUDED.backend_host,
 			system_identifier = EXCLUDED.system_identifier,
 			fencing_epoch = EXCLUDED.fencing_epoch,
 			app_password_enc = EXCLUDED.app_password_enc,
 			wrapped_dek = EXCLUDED.wrapped_dek,
 			updated_at = now()
-	`, tenantID, gen, accountID, rt.Port, sysID, rt.FencingEpoch, encB64, wrappedDEK); err != nil {
+	`, tenantID, gen, accountID, rt.Port, host, sysID, rt.FencingEpoch, encB64, wrappedDEK); err != nil {
 		cp.rollbackOp(ctx, opID, tenantID, err)
 		return nil, err
 	}
@@ -893,7 +909,8 @@ func (cp *ControlPlane) RecoverProvisioningOperations(ctx context.Context) (int,
 
 	// Reconcile ACTIVE clusters against Cell Agent runtime (e.g. if PG stopped cleanly during server restart).
 	if cp.agent != nil {
-		cRows, err := cp.db.Query(ctx, `SELECT tenant_id, fencing_epoch, COALESCE(wrapped_dek, '') FROM clusters WHERE state = 'ACTIVE'`)
+		myHost := cp.effectiveBackendHost()
+		cRows, err := cp.db.Query(ctx, `SELECT tenant_id, fencing_epoch, COALESCE(wrapped_dek, '') FROM clusters WHERE state = 'ACTIVE' AND COALESCE(backend_host, '') IN ('', $1)`, myHost)
 		if err == nil {
 			type activeRow struct {
 				tid        string
@@ -915,7 +932,7 @@ func (cp *ControlPlane) RecoverProvisioningOperations(ctx context.Context) (int,
 						_ = cp.agent.WriteTenantConfigs(r.tid)
 					}
 					if rt, err := cp.agent.StartOrAdoptTenant(r.tid, r.epoch); err == nil {
-						_, _ = cp.db.Exec(ctx, `UPDATE clusters SET direct_port = $2, updated_at = now() WHERE tenant_id = $1`, r.tid, rt.Port)
+						_, _ = cp.db.Exec(ctx, `UPDATE clusters SET direct_port = $2, backend_host = $3, updated_at = now() WHERE tenant_id = $1`, r.tid, rt.Port, myHost)
 						if err := cp.ensurePageserverBootstrapAndWAL(ctx, r.tid, rt); err != nil {
 							log.Printf("[pageserver] adopt walreceiver for %s failed: %v", r.tid, err)
 						}
@@ -1075,22 +1092,31 @@ func (cp *ControlPlane) TouchTenantActivity(tenantID string) {
 
 // GetTenantRouteAndCredentials resolves tenant state, backend endpoint, and decrypted app_user password.
 func (cp *ControlPlane) GetTenantRouteAndCredentials(ctx context.Context, tenantID string) (state string, directPort int, sockDir string, appPassword string, err error) {
+	state, directPort, _, sockDir, appPassword, err = cp.GetTenantRouteHostAndCredentials(ctx, tenantID)
+	return state, directPort, sockDir, appPassword, err
+}
+
+// GetTenantRouteHostAndCredentials resolves tenant state, backend host/port, and decrypted app_user password.
+func (cp *ControlPlane) GetTenantRouteHostAndCredentials(ctx context.Context, tenantID string) (state string, directPort int, backendHost string, sockDir string, appPassword string, err error) {
 	if err := tenant.ValidateID(tenantID); err != nil {
-		return "", 0, "", "", err
+		return "", 0, "", "", "", err
 	}
 	if cp.db == nil || cp.kms == nil {
-		return "", 0, "", "", errors.New("control plane storage not initialized")
+		return "", 0, "", "", "", errors.New("control plane storage not initialized")
 	}
 	var owner, encB64, wrappedDEK string
 	err = cp.db.QueryRow(ctx,
-		`SELECT state, direct_port, account_id, app_password_enc, wrapped_dek FROM clusters WHERE tenant_id = $1`,
+		`SELECT state, direct_port, COALESCE(backend_host, ''), account_id, app_password_enc, wrapped_dek FROM clusters WHERE tenant_id = $1`,
 		tenantID,
-	).Scan(&state, &directPort, &owner, &encB64, &wrappedDEK)
+	).Scan(&state, &directPort, &backendHost, &owner, &encB64, &wrappedDEK)
 	if err != nil {
-		return "", 0, "", "", err
+		return "", 0, "", "", "", err
 	}
 	if state == "DELETING" || state == "PURGED" {
-		return "", 0, "", "", ErrNotFound
+		return "", 0, "", "", "", ErrNotFound
+	}
+	if backendHost == "" {
+		backendHost = cp.effectiveBackendHost()
 	}
 	if wrappedDEK != "" {
 		_ = cp.kms.LoadWrappedDEK(tenantID, wrappedDEK)
@@ -1101,7 +1127,7 @@ func (cp *ControlPlane) GetTenantRouteAndCredentials(ctx context.Context, tenant
 			appPassword = string(pt)
 		}
 	}
-	if cp.agent != nil {
+	if cp.agent != nil && backendHost == cp.effectiveBackendHost() {
 		if rt, ok := cp.agent.GetTenant(tenantID); ok && rt != nil {
 			sockDir = rt.SockDir
 			if rt.Port > 0 {
@@ -1111,7 +1137,7 @@ func (cp *ControlPlane) GetTenantRouteAndCredentials(ctx context.Context, tenant
 			sockDir = filepath.Join(sp, "sock")
 		}
 	}
-	return state, directPort, sockDir, appPassword, nil
+	return state, directPort, backendHost, sockDir, appPassword, nil
 }
 
 func (cp *ControlPlane) lockTenantLifecycle(tenantID string) func() {
@@ -1132,28 +1158,54 @@ func (cp *ControlPlane) lockTenantLifecycle(tenantID string) func() {
 // WakeTenant coalesces concurrent wake requests for a SUSPENDED tenant via singleflight,
 // starting the tenant's PostgreSQL 17 instance once and transitioning state back to ACTIVE.
 func (cp *ControlPlane) WakeTenant(ctx context.Context, tenantID string) (directPort int, sockDir string, appPassword string, err error) {
+	directPort, _, sockDir, appPassword, err = cp.WakeTenantWithHost(ctx, tenantID)
+	return directPort, sockDir, appPassword, err
+}
+
+// WakeTenantWithHost wakes a tenant (or returns its active remote host/port if already running on another server).
+func (cp *ControlPlane) WakeTenantWithHost(ctx context.Context, tenantID string) (directPort int, backendHost string, sockDir string, appPassword string, err error) {
 	if err := tenant.ValidateID(tenantID); err != nil {
-		return 0, "", "", err
+		return 0, "", "", "", err
 	}
 	if cp.agent == nil {
-		return 0, "", "", errors.New("cell agent not configured")
+		return 0, "", "", "", errors.New("cell agent not configured")
 	}
+	myHost := cp.effectiveBackendHost()
 	v, err, _ := cp.wakeGroup.Do(tenantID, func() (any, error) {
 		cp.cancelActiveOffload(tenantID)
 		unlock := cp.lockTenantLifecycle(tenantID)
 		defer unlock()
-		var curState string
+		var curState, curHost string
 		var curPort int
 		var epoch int64
 		var wrappedDEK, generation, appPasswordEnc string
 		if qErr := cp.db.QueryRow(ctx,
-			`SELECT state, direct_port, fencing_epoch, COALESCE(wrapped_dek, ''), COALESCE(generation, ''), COALESCE(app_password_enc, '') FROM clusters WHERE tenant_id = $1`,
+			`SELECT state, direct_port, COALESCE(backend_host, ''), fencing_epoch, COALESCE(wrapped_dek, ''), COALESCE(generation, ''), COALESCE(app_password_enc, '') FROM clusters WHERE tenant_id = $1`,
 			tenantID,
-		).Scan(&curState, &curPort, &epoch, &wrappedDEK, &generation, &appPasswordEnc); qErr != nil {
+		).Scan(&curState, &curPort, &curHost, &epoch, &wrappedDEK, &generation, &appPasswordEnc); qErr != nil {
 			return nil, qErr
 		}
 		if curState != "SUSPENDED" && curState != "ACTIVE" {
 			return nil, fmt.Errorf("tenant %s cannot wake from state %s", tenantID, curState)
+		}
+		if curState == "ACTIVE" && curHost != "" && curHost != myHost && curPort > 0 {
+			if wrappedDEK != "" {
+				_ = cp.kms.LoadWrappedDEK(tenantID, wrappedDEK)
+			}
+			var pw string
+			if appPasswordEnc != "" {
+				if raw, decErr := base64.StdEncoding.DecodeString(appPasswordEnc); decErr == nil {
+					if pt, ptErr := cp.kms.DecryptObject(tenantID, 1, "app_password", raw); ptErr == nil {
+						pw = string(pt)
+					}
+				}
+			}
+			return struct {
+				port     int
+				host     string
+				sockDir  string
+				password string
+			}{port: curPort, host: curHost, password: pw}, nil
 		}
 		_, _ = cp.db.Exec(ctx, `UPDATE clusters SET lifecycle_seq = lifecycle_seq + 1, updated_at = NOW() WHERE tenant_id = $1`, tenantID)
 		_, _ = cp.db.Exec(ctx,
@@ -1229,8 +1281,8 @@ func (cp *ControlPlane) WakeTenant(ctx context.Context, tenantID string) (direct
 		log.Printf("[wake] tenant=%s local_pgdata=%v restore=%v preload=%v start=%v ps_wal=%v total=%v",
 			tenantID, hasLocal, restoreDur, preloadDur, startDur, psWalDur, time.Since(wakeTotalStart))
 		if _, uErr := cp.db.Exec(ctx,
-			`UPDATE clusters SET state = 'ACTIVE', direct_port = $2, updated_at = NOW() WHERE tenant_id = $1`,
-			tenantID, rt.Port,
+			`UPDATE clusters SET state = 'ACTIVE', direct_port = $2, backend_host = $3, updated_at = NOW() WHERE tenant_id = $1`,
+			tenantID, rt.Port, myHost,
 		); uErr != nil {
 			return nil, uErr
 		}
@@ -1246,19 +1298,21 @@ func (cp *ControlPlane) WakeTenant(ctx context.Context, tenantID string) (direct
 		}
 		return struct {
 			port     int
+			host     string
 			sockDir  string
 			password string
-		}{port: rt.Port, sockDir: rt.SockDir, password: pw}, nil
+		}{port: rt.Port, host: myHost, sockDir: rt.SockDir, password: pw}, nil
 	})
 	if err != nil {
-		return 0, "", "", err
+		return 0, "", "", "", err
 	}
 	res := v.(struct {
 		port     int
+		host     string
 		sockDir  string
 		password string
 	})
-	return res.port, res.sockDir, res.password, nil
+	return res.port, res.host, res.sockDir, res.password, nil
 }
 
 // SuspendTenant verifies fail-closed drain guards (including optional pooler drain and live PG17 checks)
@@ -1467,7 +1521,8 @@ func (cp *ControlPlane) SuspendIdleTenants(ctx context.Context, idleTimeout time
 	if idleTimeout <= 0 {
 		return 0, nil
 	}
-	rows, err := cp.db.Query(ctx, `SELECT tenant_id FROM clusters WHERE state = 'ACTIVE'`)
+	myHost := cp.effectiveBackendHost()
+	rows, err := cp.db.Query(ctx, `SELECT tenant_id FROM clusters WHERE state = 'ACTIVE' AND COALESCE(backend_host, '') IN ('', $1)`, myHost)
 	if err != nil {
 		return 0, err
 	}

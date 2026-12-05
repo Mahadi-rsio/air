@@ -7,8 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"math"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -70,6 +75,14 @@ func (cp *ControlPlane) HTTPHandler() http.Handler {
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
+
+	r.GET("/readyz", func(c *gin.Context) {
+		if err := cp.db.Ping(c.Request.Context()); err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"ready": false, "status": "unhealthy", "error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ready": true, "status": "ok"})
 	})
 
 	v1 := r.Group("/v1", cp.authMiddleware())
@@ -223,6 +236,14 @@ func (cp *ControlPlane) RunnerHTTPHandler() http.Handler {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 
+	r.GET("/readyz", func(c *gin.Context) {
+		if err := cp.db.Ping(c.Request.Context()); err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"ready": false, "status": "unhealthy", "error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ready": true, "status": "ok"})
+	})
+
 	cp.registerInternalRoutes(r)
 	return r
 }
@@ -313,7 +334,7 @@ func (cp *ControlPlane) registerInternalRoutes(r *gin.Engine) {
 
 		internal.POST("/databases/:id/start", func(c *gin.Context) {
 			id := c.Param("id")
-			port, sockDir, appPass, err := cp.WakeTenant(c.Request.Context(), id)
+			port, host, sockDir, appPass, err := cp.WakeTenantWithHost(c.Request.Context(), id)
 			if err != nil {
 				writeControlError(c, err)
 				return
@@ -322,7 +343,7 @@ func (cp *ControlPlane) registerInternalRoutes(r *gin.Engine) {
 			c.JSON(http.StatusOK, gin.H{
 				"tenant_id":    id,
 				"state":        "ACTIVE",
-				"host":         cp.backendHost,
+				"host":         host,
 				"port":         port,
 				"sock_dir":     sockDir,
 				"app_password": appPass,
@@ -349,7 +370,7 @@ func (cp *ControlPlane) registerInternalRoutes(r *gin.Engine) {
 
 		internal.GET("/tenants/:id/route", func(c *gin.Context) {
 			id := c.Param("id")
-			state, port, sockDir, appPass, err := cp.GetTenantRouteAndCredentials(c.Request.Context(), id)
+			state, port, host, sockDir, appPass, err := cp.GetTenantRouteHostAndCredentials(c.Request.Context(), id)
 			if err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
 					c.JSON(http.StatusNotFound, gin.H{"error": "tenant not found"})
@@ -361,7 +382,7 @@ func (cp *ControlPlane) registerInternalRoutes(r *gin.Engine) {
 			c.JSON(http.StatusOK, gin.H{
 				"tenant_id":    id,
 				"state":        state,
-				"host":         cp.backendHost,
+				"host":         host,
 				"port":         port,
 				"sock_dir":     sockDir,
 				"app_password": appPass,
@@ -370,7 +391,7 @@ func (cp *ControlPlane) registerInternalRoutes(r *gin.Engine) {
 
 		internal.POST("/tenants/:id/wake", func(c *gin.Context) {
 			id := c.Param("id")
-			port, sockDir, appPass, err := cp.WakeTenant(c.Request.Context(), id)
+			port, host, sockDir, appPass, err := cp.WakeTenantWithHost(c.Request.Context(), id)
 			if err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
 					c.JSON(http.StatusNotFound, gin.H{"error": "tenant not found"})
@@ -383,7 +404,7 @@ func (cp *ControlPlane) registerInternalRoutes(r *gin.Engine) {
 			c.JSON(http.StatusOK, gin.H{
 				"tenant_id":    id,
 				"state":        "ACTIVE",
-				"host":         cp.backendHost,
+				"host":         host,
 				"port":         port,
 				"sock_dir":     sockDir,
 				"app_password": appPass,
@@ -399,7 +420,167 @@ func (cp *ControlPlane) registerInternalRoutes(r *gin.Engine) {
 			cp.TouchTenantActivity(id)
 			c.Status(http.StatusNoContent)
 		})
+
+		internal.GET("/metrics", func(c *gin.Context) {
+			usedBytes, totalBytes, utilPct := readMachineMemoryStats()
+			activeTenants := 0
+			if cp.agent != nil {
+				activeTenants = cp.agent.ActiveTenantCount()
+			}
+			c.JSON(http.StatusOK, gin.H{
+				"host":           cp.effectiveBackendHost(),
+				"active_tenants": activeTenants,
+				"memory": gin.H{
+					"used_bytes":  usedBytes,
+					"total_bytes": totalBytes,
+					"util_pct":    utilPct,
+				},
+			})
+		})
 	}
+}
+
+// readMachineMemoryStats returns (usedBytes, totalBytes, utilPct) using /proc/meminfo
+// (MemTotal - MemAvailable, which accurately reflects reclaimable page cache vs real pressure),
+// bounded by cgroup v2 memory.max when set.
+func readMachineMemoryStats() (uint64, uint64, float64) {
+	var memTotalKB, memAvailKB uint64
+	if raw, err := os.ReadFile("/proc/meminfo"); err == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 2 {
+				continue
+			}
+			v, perr := strconv.ParseUint(fields[1], 10, 64)
+			if perr != nil {
+				continue
+			}
+			switch fields[0] {
+			case "MemTotal:":
+				memTotalKB = v
+			case "MemAvailable:":
+				memAvailKB = v
+			}
+		}
+	}
+	if memTotalKB > 0 {
+		total := memTotalKB * 1024
+		avail := memAvailKB * 1024
+		if avail > total {
+			avail = total
+		}
+		used := total - avail
+		pct := (float64(used) / float64(total)) * 100.0
+		return used, total, pct
+	}
+	// Fallback to cgroup v2 if /proc/meminfo unavailable.
+	curRaw, err1 := os.ReadFile("/sys/fs/cgroup/memory.current")
+	maxRaw, err2 := os.ReadFile("/sys/fs/cgroup/memory.max")
+	if err1 == nil && err2 == nil {
+		cur, e1 := strconv.ParseUint(strings.TrimSpace(string(curRaw)), 10, 64)
+		maxVal, e2 := strconv.ParseUint(strings.TrimSpace(string(maxRaw)), 10, 64)
+		if e1 == nil && e2 == nil && maxVal > 0 {
+			return cur, maxVal, (float64(cur) / float64(maxVal)) * 100.0
+		}
+	}
+	return 0, 0, 0
+}
+
+// StartAutoscalerSocketReporter maintains a persistent TCP socket connection to the
+// autoscaler and pushes memory/tenant metrics without polling.
+func (cp *ControlPlane) StartAutoscalerSocketReporter(ctx context.Context, addr string) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return
+	}
+	machineID := strings.TrimSpace(os.Getenv("FLY_MACHINE_ID"))
+	if machineID == "" {
+		machineID = cp.effectiveBackendHost()
+	}
+
+	type socketMemory struct {
+		UsedBytes  uint64  `json:"used_bytes"`
+		TotalBytes uint64  `json:"total_bytes"`
+		UtilPct    float64 `json:"util_pct"`
+	}
+	type socketFrame struct {
+		Token         string       `json:"token,omitempty"`
+		MachineID     string       `json:"machine_id"`
+		Host          string       `json:"host,omitempty"`
+		ActiveTenants int          `json:"active_tenants"`
+		Memory        socketMemory `json:"memory"`
+		TsMs          int64        `json:"ts_ms"`
+	}
+
+	go func() {
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			dialer := net.Dialer{Timeout: 5 * time.Second, KeepAlive: 15 * time.Second}
+			conn, err := dialer.DialContext(ctx, "tcp", addr)
+			if err != nil {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(2 * time.Second):
+					continue
+				}
+			}
+			log.Printf("[air-server] connected telemetry socket to autoscaler (%s)", addr)
+
+			lastSent := time.Time{}
+			lastPct := -100.0
+			ticker := time.NewTicker(1 * time.Second)
+			connBroken := false
+			for !connBroken {
+				used, total, pct := readMachineMemoryStats()
+				now := time.Now()
+				if lastSent.IsZero() || pct >= 70.0 || math.Abs(pct-lastPct) >= 2.0 || now.Sub(lastSent) >= 10*time.Second {
+					activeTenants := 0
+					if cp.agent != nil {
+						activeTenants = cp.agent.ActiveTenantCount()
+					}
+					frame := socketFrame{
+						Token:         cp.internalToken,
+						MachineID:     machineID,
+						Host:          cp.effectiveBackendHost(),
+						ActiveTenants: activeTenants,
+						Memory: socketMemory{
+							UsedBytes:  used,
+							TotalBytes: total,
+							UtilPct:    pct,
+						},
+						TsMs: now.UnixMilli(),
+					}
+					b, _ := json.Marshal(frame)
+					b = append(b, '\n')
+					_ = conn.SetWriteDeadline(now.Add(5 * time.Second))
+					if _, werr := conn.Write(b); werr != nil {
+						log.Printf("[air-server] autoscaler socket write failed: %v", werr)
+						connBroken = true
+						break
+					}
+					lastSent = now
+					lastPct = pct
+				}
+				select {
+				case <-ctx.Done():
+					ticker.Stop()
+					_ = conn.Close()
+					return
+				case <-ticker.C:
+				}
+			}
+			ticker.Stop()
+			_ = conn.Close()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}()
 }
 
 func (cp *ControlPlane) internalAuthMiddleware() gin.HandlerFunc {

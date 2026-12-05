@@ -5,7 +5,7 @@ import (
 	"fmt"
 )
 
-const currentSchemaVersion = 8
+const currentSchemaVersion = 9
 
 func (cp *ControlPlane) runMigrations(ctx context.Context) error {
 	if _, err := cp.db.Exec(ctx, `
@@ -288,6 +288,25 @@ func (cp *ControlPlane) runMigrations(ctx context.Context) error {
 		for _, s := range stmts {
 			if _, err := tx.Exec(ctx, s); err != nil {
 				return fmt.Errorf("migration v8 failed: %w", err)
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+	}
+	if current < 9 {
+		tx, err := cp.db.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback(ctx)
+		stmts := []string{
+			`ALTER TABLE clusters ADD COLUMN IF NOT EXISTS backend_host TEXT NOT NULL DEFAULT ''`,
+			`INSERT INTO schema_migrations(version) VALUES (9) ON CONFLICT DO NOTHING`,
+		}
+		for _, s := range stmts {
+			if _, err := tx.Exec(ctx, s); err != nil {
+				return fmt.Errorf("migration v9 failed: %w", err)
 			}
 		}
 		if err := tx.Commit(ctx); err != nil {

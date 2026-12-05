@@ -918,6 +918,13 @@ func (a *Agent) GetTenant(tenantID string) (*TenantRuntime, bool) {
 	return rt, ok
 }
 
+// ActiveTenantCount returns the number of currently tracked active tenant runtimes on this agent.
+func (a *Agent) ActiveTenantCount() int {
+	a.tenantMu.RLock()
+	defer a.tenantMu.RUnlock()
+	return len(a.tenants)
+}
+
 // Close releases agent flock handles cleanly without destroying running tenant PostgreSQL processes
 // so a restarted Cell Agent can readopt running tenants.
 func (a *Agent) Close() {

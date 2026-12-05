@@ -181,6 +181,9 @@ type mockProber struct {
 	mu             sync.Mutex
 	activeConns    int64
 	maxConns       int
+	memUsedBytes   uint64
+	memTotalBytes  uint64
+	memUtilPct     float64
 	metricsErr     error
 	readinessByID  map[string]*ReadinessReport
 	meteringOK     bool
@@ -212,6 +215,9 @@ func (p *mockProber) FetchMetrics(_ context.Context, _ Machine) (*GatewayMetrics
 	gm := &GatewayMetrics{}
 	gm.Limits.MaxClientConns = p.maxConns
 	gm.Global.ActiveConnections = p.activeConns
+	gm.Memory.UsedBytes = p.memUsedBytes
+	gm.Memory.TotalBytes = p.memTotalBytes
+	gm.Memory.UtilPct = p.memUtilPct
 	return gm, nil
 }
 
@@ -962,5 +968,115 @@ func TestScaleOutThenInReusesTheDetachedVolume(t *testing.T) {
 	second := tick(121000, "scale_out_admitted")
 	if first.MachineID == second.MachineID || first.RetainedVolumeID != second.RetainedVolumeID || fly.volumeCalls != 1 {
 		t.Fatalf("expected new burst Machine on the existing volume, got first=%+v second=%+v", first, second)
+	}
+}
+
+func TestServerMemoryScaleOutAt70Pct(t *testing.T) {
+	baseline, volume := baselineFixture()
+	baseline.Config.Mounts = []MountConfig{{Volume: volume.ID, Path: "/var/lib/air"}}
+	fly := newMockFly([]Machine{baseline}, []Volume{volume})
+	prober := newMockProber(0, 0)
+	prober.memTotalBytes = 1024 * 1024 * 1024
+	prober.memUsedBytes = 750 * 1024 * 1024
+	prober.memUtilPct = 73.2
+
+	cfg := testConfig(t)
+	cfg.AppName = "air-pg-server"
+	cfg.TargetType = "server"
+	cfg.Mode = ModeEnforce
+	cfg.HighMemUtilPct = 70
+	cfg.SustainedHighTicks = 1
+	cfg.BurstCPUKind = "shared"
+	cfg.BurstCPUs = 2
+	cfg.BurstMemoryMB = 1024
+	cfg.BurstVolumeSizeGB = 1
+	cfg.BurstMountPath = "/var/lib/air"
+
+	store, err := NewStore(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := NewController(cfg, store, fly, prober)
+	res, err := ctrl.HandleTick(context.Background(), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Action != "scale_out_admitted" {
+		t.Fatalf("expected scale_out_admitted, got %+v", res)
+	}
+	if res.PeakMemUtilPct < 70 {
+		t.Fatalf("expected peak_mem_util_pct >= 70, got %.2f", res.PeakMemUtilPct)
+	}
+	burst, err := fly.GetMachine(context.Background(), res.MachineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if burst.Config.Guest.CPUKind != "shared" || burst.Config.Guest.CPUs != 2 || burst.Config.Guest.MemoryMB != 1024 {
+		t.Fatalf("unexpected guest config: %+v", burst.Config.Guest)
+	}
+	if len(burst.Config.Mounts) != 1 || burst.Config.Mounts[0].Path != "/var/lib/air" {
+		t.Fatalf("unexpected mount config: %+v", burst.Config.Mounts)
+	}
+}
+
+func TestSocketPushTriggersImmediateScaleOut(t *testing.T) {
+	baseline, volume := baselineFixture()
+	baseline.Config.Mounts = []MountConfig{{Volume: volume.ID, Path: "/var/lib/air"}}
+	fly := newMockFly([]Machine{baseline}, []Volume{volume})
+	prober := newMockProber(0, 0)
+	prober.metricsErr = context.DeadlineExceeded // HTTP polling must NOT be used when socket sample is fresh.
+
+	cfg := testConfig(t)
+	cfg.AppName = "air-pg-server"
+	cfg.TargetType = "server"
+	cfg.Mode = ModeEnforce
+	cfg.HighMemUtilPct = 70
+	cfg.SustainedHighTicks = 1
+	cfg.BurstCPUKind = "shared"
+	cfg.BurstCPUs = 2
+	cfg.BurstMemoryMB = 1024
+	cfg.BurstVolumeSizeGB = 1
+	cfg.BurstMountPath = "/var/lib/air"
+
+	hub := NewSocketMetricsHub(70)
+	srv := NewSocketServer("127.0.0.1:0", cfg.InternalToken, hub)
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	store, err := NewStore(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := NewController(cfg, store, fly, prober)
+	ctrl.SetSocketHub(hub)
+
+	conn, err := net.Dial("tcp", srv.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	_, err = conn.Write([]byte(`{"token":"` + cfg.InternalToken + `","machine_id":"m_baseline","active_tenants":9,"memory":{"used_bytes":780000000,"total_bytes":1073741824,"util_pct":72.6}}` + "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-hub.NotifyCh():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected immediate socket notification on >=70% memory frame")
+	}
+
+	res, err := ctrl.HandleTick(context.Background(), 2000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Action != "scale_out_admitted" {
+		t.Fatalf("expected scale_out_admitted from socket metrics, got %+v", res)
+	}
+	if prober.metricsCalls != 0 {
+		t.Fatalf("expected 0 HTTP FetchMetrics polls when socket metrics are fresh, got %d", prober.metricsCalls)
 	}
 }

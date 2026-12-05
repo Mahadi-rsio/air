@@ -69,15 +69,20 @@ func NewTenantDiscovery(cfg Config) (*TenantDiscovery, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn, err := grpc.NewClient(
-		cfg.GRPCAddr,
+	target := cfg.GRPCAddr
+	dialOpts := []grpc.DialOption{
 		dialOption,
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
 			Time:                30 * time.Second,
 			Timeout:             5 * time.Second,
 			PermitWithoutStream: true,
 		}),
-	)
+	}
+	if strings.Contains(target, ".internal") && !strings.HasPrefix(target, "dns:///") {
+		target = "dns:///" + target
+		dialOpts = append(dialOpts, grpc.WithDefaultServiceConfig(`{"loadBalancingConfig":[{"round_robin":{}}]}`))
+	}
+	conn, err := grpc.NewClient(target, dialOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create gRPC client for %s: %w", cfg.GRPCAddr, err)
 	}
@@ -186,7 +191,7 @@ func (d *TenantDiscovery) withCtx(parent context.Context, timeout time.Duration)
 
 func (d *TenantDiscovery) fromProtoRoute(resp *pb.TenantRouteResponse) TenantRoute {
 	host := resp.Host
-	if d.cfg.BackendHost != "" {
+	if host == "" {
 		host = d.cfg.BackendHost
 	}
 	return TenantRoute{
@@ -213,7 +218,10 @@ func (d *TenantDiscovery) resolveTenant(tenantID string, wakeIfSuspended bool) (
 	d.cacheMu.RLock()
 	targetID := d.resolveAliasLocked(tenantID)
 	if r, ok := d.cache[targetID]; ok && r.AppPassword != "" {
-		if (r.State == "ACTIVE" && r.Port > 0) || (!wakeIfSuspended && r.State == "SUSPENDED") {
+		if (r.State == "ACTIVE" && r.Port > 0 && (r.Host != "" || d.cfg.BackendHost != "")) || (!wakeIfSuspended && r.State == "SUSPENDED") {
+			if r.Host == "" {
+				r.Host = d.cfg.BackendHost
+			}
 			d.cacheMu.RUnlock()
 			return r, codes.OK, nil
 		}
@@ -738,7 +746,7 @@ func (d *TenantDiscovery) pollMetadataOnce(parent context.Context) {
 		d.pgConn = conn
 	}
 
-	rows, err := d.pgConn.Query(ctx, "SELECT tenant_id, state, direct_port FROM clusters WHERE state NOT IN ('DELETING', 'PURGED')")
+	rows, err := d.pgConn.Query(ctx, "SELECT tenant_id, state, direct_port, COALESCE(backend_host, '') FROM clusters WHERE state NOT IN ('DELETING', 'PURGED')")
 	if err != nil {
 		_ = d.pgConn.Close(context.Background())
 		d.pgConn = nil
@@ -749,10 +757,12 @@ func (d *TenantDiscovery) pollMetadataOnce(parent context.Context) {
 	var discovered []TenantRoute
 	for rows.Next() {
 		var r TenantRoute
-		if err := rows.Scan(&r.TenantID, &r.State, &r.Port); err != nil {
+		if err := rows.Scan(&r.TenantID, &r.State, &r.Port, &r.Host); err != nil {
 			continue
 		}
-		r.Host = d.cfg.BackendHost
+		if r.Host == "" {
+			r.Host = d.cfg.BackendHost
+		}
 		discovered = append(discovered, r)
 	}
 	if rows.Err() != nil {
@@ -774,7 +784,7 @@ func (d *TenantDiscovery) reconcileSnapshot(discovered []TenantRoute) {
 			d.cache[r.TenantID] = r
 			changed = append(changed, r)
 			log.Printf("[air-gateway] discovered tenant db=%s state=%s port=%d", r.TenantID, r.State, r.Port)
-		} else if cur.State != r.State || cur.Port != r.Port || cur.Generation != r.Generation || cur.FencingEpoch != r.FencingEpoch {
+		} else if cur.State != r.State || cur.Port != r.Port || (r.Host != "" && cur.Host != r.Host) || cur.Generation != r.Generation || cur.FencingEpoch != r.FencingEpoch {
 			cur.State = r.State
 			cur.Port = r.Port
 			if r.Generation != "" {

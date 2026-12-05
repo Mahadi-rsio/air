@@ -24,6 +24,8 @@ type TickResult struct {
 	MaxConns         int     `json:"max_conns"`
 	UtilPct          float64 `json:"util_pct"`
 	PeakUtilPct      float64 `json:"peak_util_pct"`
+	PeakMemUtilPct   float64 `json:"peak_mem_util_pct,omitempty"`
+	AvgMemUtilPct    float64 `json:"avg_mem_util_pct,omitempty"`
 	SpareConns       int     `json:"spare_conns"`
 	HighTicks        int     `json:"high_ticks"`
 	LowTicks         int     `json:"low_ticks"`
@@ -46,10 +48,11 @@ type StatusSnapshot struct {
 
 // Controller implements the native Fly.io gateway autoscaler control loop.
 type Controller struct {
-	cfg    Config
-	store  *Store
-	fly    FlyClient
-	prober GatewayProber
+	cfg       Config
+	store     *Store
+	fly       FlyClient
+	prober    GatewayProber
+	socketHub *SocketMetricsHub
 
 	sleepFn func(ctx context.Context, d time.Duration) error
 
@@ -87,6 +90,13 @@ func newOpID(prefix string) string {
 	var b [6]byte
 	_, _ = rand.Read(b[:])
 	return prefix + "_" + hex.EncodeToString(b[:])
+}
+
+// SetSocketHub attaches a push-based SocketMetricsHub to prefer socket metrics over HTTP polling.
+func (c *Controller) SetSocketHub(h *SocketMetricsHub) {
+	c.mu.Lock()
+	c.socketHub = h
+	c.mu.Unlock()
 }
 
 // ReconcileOnStartup reconciles persisted pending operations against Fly inventory on controller startup.
@@ -336,43 +346,82 @@ func (c *Controller) reconcileInventory(machines []Machine, volumes []Volume, no
 }
 
 type aggregatedMetrics struct {
-	PeakUtilPct float64
-	ActiveConns int64
-	MaxConns    int
-	OK          bool
-	Err         string
+	PeakUtilPct    float64
+	PeakMemUtilPct float64
+	AvgMemUtilPct  float64
+	ActiveConns    int64
+	MaxConns       int
+	OK             bool
+	Err            string
 }
 
 func (c *Controller) collectGatewayMetrics(ctx context.Context, activeMachines []Machine) aggregatedMetrics {
 	if len(activeMachines) == 0 {
-		return aggregatedMetrics{OK: false, Err: "no active gateway machines"}
+		return aggregatedMetrics{OK: false, Err: "no active target machines"}
 	}
 	var totalActive int64
 	var totalMax int
 	var peakUtilPct float64
+	var peakMemUtilPct float64
+	var sumMemUtilPct float64
+	var memSamples int
+	c.mu.Lock()
+	hub := c.socketHub
+	c.mu.Unlock()
+
 	for _, m := range activeMachines {
-		gm, err := c.prober.FetchMetrics(ctx, m)
-		if err != nil {
-			return aggregatedMetrics{OK: false, Err: fmt.Sprintf("metrics fetch failed for %s: %v", m.ID, err)}
+		var gm *GatewayMetrics
+		var err error
+		if hub != nil {
+			if pushed, ok := hub.GetFresh(m.ID, 30*time.Second); ok {
+				gm = pushed
+			}
+		}
+		if gm == nil {
+			gm, err = c.prober.FetchMetrics(ctx, m)
+			if err != nil {
+				return aggregatedMetrics{OK: false, Err: fmt.Sprintf("metrics fetch failed for %s: %v", m.ID, err)}
+			}
 		}
 		if gm == nil || gm.Global.ActiveConnections < 0 {
-			return aggregatedMetrics{Err: "invalid connection sample from " + m.ID}
+			return aggregatedMetrics{Err: "invalid metrics sample from " + m.ID}
 		}
-		if gm.Limits.MaxClientConns <= 0 {
+		if c.cfg.TargetType == "server" {
+			if gm.Memory.TotalBytes == 0 {
+				return aggregatedMetrics{OK: false, Err: fmt.Sprintf("missing memory metrics on server %s", m.ID)}
+			}
+		} else if gm.Limits.MaxClientConns <= 0 {
 			return aggregatedMetrics{OK: false, Err: fmt.Sprintf("invalid max_client_conns=%d on %s", gm.Limits.MaxClientConns, m.ID)}
 		}
-		peakUtilPct = max(peakUtilPct, 100*float64(gm.Global.ActiveConnections)/float64(gm.Limits.MaxClientConns))
-		totalActive += gm.Global.ActiveConnections
-		totalMax += gm.Limits.MaxClientConns
+		if gm.Limits.MaxClientConns > 0 {
+			peakUtilPct = max(peakUtilPct, 100*float64(gm.Global.ActiveConnections)/float64(gm.Limits.MaxClientConns))
+			totalActive += gm.Global.ActiveConnections
+			totalMax += gm.Limits.MaxClientConns
+		}
+		if gm.Memory.TotalBytes > 0 {
+			memPct := gm.Memory.UtilPct
+			if memPct <= 0 {
+				memPct = 100 * float64(gm.Memory.UsedBytes) / float64(gm.Memory.TotalBytes)
+			}
+			peakMemUtilPct = max(peakMemUtilPct, memPct)
+			sumMemUtilPct += memPct
+			memSamples++
+		}
 	}
-	if totalMax <= 0 {
+	if c.cfg.TargetType != "server" && totalMax <= 0 {
 		return aggregatedMetrics{OK: false, Err: "aggregate max_client_conns <= 0"}
 	}
+	avgMem := 0.0
+	if memSamples > 0 {
+		avgMem = sumMemUtilPct / float64(memSamples)
+	}
 	return aggregatedMetrics{
-		PeakUtilPct: peakUtilPct,
-		ActiveConns: totalActive,
-		MaxConns:    totalMax,
-		OK:          true,
+		PeakUtilPct:    peakUtilPct,
+		PeakMemUtilPct: peakMemUtilPct,
+		AvgMemUtilPct:  avgMem,
+		ActiveConns:    totalActive,
+		MaxConns:       totalMax,
+		OK:             true,
 	}
 }
 
@@ -479,10 +528,26 @@ func (c *Controller) HandleTick(ctx context.Context, nowMs int64) (TickResult, e
 		return res, nil
 	}
 
-	utilPct := (float64(metrics.ActiveConns) / float64(metrics.MaxConns)) * 100.0
-	spareConns := max(0, metrics.MaxConns-int(metrics.ActiveConns))
-	isHighLoad := metrics.PeakUtilPct >= c.cfg.HighConnUtilPct || spareConns < c.cfg.MinSpareConns
-	isLowLoad := !isHighLoad && utilPct <= c.cfg.LowConnUtilPct && spareConns >= c.cfg.MinSpareConns*2
+	var utilPct float64
+	var spareConns int
+	var isHighLoad, isLowLoad bool
+	if c.cfg.TargetType == "server" {
+		utilPct = metrics.AvgMemUtilPct
+		highThresh := c.cfg.HighMemUtilPct
+		if highThresh <= 0 {
+			highThresh = 70
+		}
+		isHighLoad = metrics.PeakMemUtilPct >= highThresh
+		if c.cfg.LowMemUtilPct > 0 {
+			isLowLoad = !isHighLoad && utilPct <= c.cfg.LowMemUtilPct
+		}
+	} else {
+		utilPct = (float64(metrics.ActiveConns) / float64(metrics.MaxConns)) * 100.0
+		spareConns = max(0, metrics.MaxConns-int(metrics.ActiveConns))
+		isHighLoad = metrics.PeakUtilPct >= c.cfg.HighConnUtilPct || spareConns < c.cfg.MinSpareConns ||
+			(c.cfg.HighMemUtilPct > 0 && metrics.PeakMemUtilPct >= c.cfg.HighMemUtilPct)
+		isLowLoad = !isHighLoad && utilPct <= c.cfg.LowConnUtilPct && spareConns >= c.cfg.MinSpareConns*2
+	}
 
 	var highTicks, lowTicks int
 	var lastOutMs, lastInMs int64
@@ -513,6 +578,8 @@ func (c *Controller) HandleTick(ctx context.Context, nowMs int64) (TickResult, e
 		MaxConns:       metrics.MaxConns,
 		UtilPct:        utilPct,
 		PeakUtilPct:    metrics.PeakUtilPct,
+		PeakMemUtilPct: metrics.PeakMemUtilPct,
+		AvgMemUtilPct:  metrics.AvgMemUtilPct,
 		SpareConns:     spareConns,
 		HighTicks:      highTicks,
 		LowTicks:       lowTicks,
@@ -771,17 +838,32 @@ func (c *Controller) buildBurstMachineRequest(opID, volumeID string, baseline *M
 		files = append(files, baseline.Config.Files...)
 	}
 
-	env["AIR_BILLING_ENABLED"] = "true"
-	env["AIR_METERING_LOG_DIR"] = "/var/lib/air-gateway/metering"
-	env["AIR_GATEWAY_CORDONED"] = "false"
-	env["AIR_GATEWAY_DISCOVERY_HOST"] = c.cfg.AppName + ".internal"
-	env["AIR_GATEWAY_PEER_ADMIN_PORT"] = "9093"
-	env["AIR_GATEWAY_PRIVATE_HTTP_ADDR"] = fmt.Sprintf("[::]:%d", c.cfg.GatewayPrivateHTTPPort)
+	mountPath := c.cfg.BurstMountPath
+	if mountPath == "" {
+		if c.cfg.TargetType == "server" {
+			mountPath = "/var/lib/air"
+		} else {
+			mountPath = "/var/lib/air-gateway"
+		}
+	}
+
+	if c.cfg.TargetType == "server" {
+		if env["AIR_HTTP_ADDR"] == "" {
+			env["AIR_HTTP_ADDR"] = fmt.Sprintf("[::]:%d", c.cfg.GatewayPrivateHTTPPort)
+		}
+	} else {
+		env["AIR_BILLING_ENABLED"] = "true"
+		env["AIR_METERING_LOG_DIR"] = "/var/lib/air-gateway/metering"
+		env["AIR_GATEWAY_CORDONED"] = "false"
+		env["AIR_GATEWAY_DISCOVERY_HOST"] = c.cfg.AppName + ".internal"
+		env["AIR_GATEWAY_PEER_ADMIN_PORT"] = "9093"
+		env["AIR_GATEWAY_PRIVATE_HTTP_ADDR"] = fmt.Sprintf("[::]:%d", c.cfg.GatewayPrivateHTTPPort)
+	}
 
 	return CreateMachineRequest{
 		Region:                  c.cfg.Region,
 		SkipLaunch:              false,
-		SkipServiceRegistration: true,
+		SkipServiceRegistration: c.cfg.TargetType != "server",
 		Config: MachineConfig{
 			Image: image,
 			Env:   env,
@@ -790,7 +872,7 @@ func (c *Controller) buildBurstMachineRequest(opID, volumeID string, baseline *M
 				CPUs:     c.cfg.BurstCPUs,
 				MemoryMB: c.cfg.BurstMemoryMB,
 			},
-			Mounts:   []MountConfig{{Volume: volumeID, Path: "/var/lib/air-gateway"}},
+			Mounts:   []MountConfig{{Volume: volumeID, Path: mountPath}},
 			Services: services,
 			Files:    files,
 			Metadata: map[string]string{
@@ -828,10 +910,17 @@ func (c *Controller) verifyAndAdmitBurst(ctx context.Context, opID string, machi
 	for attempt := 0; attempt < c.cfg.ReadinessMaxAttempts; attempt++ {
 		rep, err := c.prober.CheckReadiness(ctx, machine)
 		if err == nil && rep != nil {
-			checks := rep.Checks
-			if checks["tls"].OK && checks["discovery"].OK && checks["backends"].OK && checks["metering"].OK {
-				subsystemsOK = true
-				break
+			if c.cfg.TargetType == "server" {
+				if rep.Ready || rep.Status == "ok" {
+					subsystemsOK = true
+					break
+				}
+			} else {
+				checks := rep.Checks
+				if checks["tls"].OK && checks["discovery"].OK && checks["backends"].OK && checks["metering"].OK {
+					subsystemsOK = true
+					break
+				}
 			}
 		}
 		if attempt+1 < c.cfg.ReadinessMaxAttempts {
@@ -841,16 +930,16 @@ func (c *Controller) verifyAndAdmitBurst(ctx context.Context, opID string, machi
 		}
 	}
 
-	meteringOK := false
-	if subsystemsOK {
+	meteringOK := c.cfg.TargetType == "server"
+	if !meteringOK && subsystemsOK {
 		ms, err := c.prober.CheckMeteringStatus(ctx, machine)
 		if err == nil && ms != nil && ms.BillingEnabled && ms.Writable && ms.SinkConfigured && ms.SinkHealthy && !ms.Blocked {
 			meteringOK = true
 		}
 	}
 
-	tlsPGOK := false
-	if subsystemsOK && meteringOK {
+	tlsPGOK := c.cfg.TargetType == "server"
+	if !tlsPGOK && subsystemsOK && meteringOK {
 		if err := c.prober.VerifyPostgresTLS(ctx, machine); err == nil {
 			tlsPGOK = true
 		}
@@ -880,23 +969,25 @@ func (c *Controller) verifyAndAdmitBurst(ctx context.Context, opID string, machi
 		return baseRes, err
 	}
 
-	if err := c.prober.Uncordon(ctx, machine); err != nil {
-		_ = c.store.Update(func(s *PersistentState) {
-			if op := s.Operations[opID]; op != nil {
-				op.State = OpStateReadyVerified
-				op.LastError = "uncordon failed: " + err.Error()
-				op.UpdatedAtMs = nowMs
-			}
-		})
-		res := baseRes
-		res.Action = "scale_out_failed_uncordon"
-		res.OpID = opID
-		res.MachineID = machine.ID
-		return res, err
-	}
+	if c.cfg.TargetType != "server" {
+		if err := c.prober.Uncordon(ctx, machine); err != nil {
+			_ = c.store.Update(func(s *PersistentState) {
+				if op := s.Operations[opID]; op != nil {
+					op.State = OpStateReadyVerified
+					op.LastError = "uncordon failed: " + err.Error()
+					op.UpdatedAtMs = nowMs
+				}
+			})
+			res := baseRes
+			res.Action = "scale_out_failed_uncordon"
+			res.OpID = opID
+			res.MachineID = machine.ID
+			return res, err
+		}
 
-	if err := c.fly.SetMachineCordoned(ctx, machine.ID, false); err != nil {
-		return baseRes, err
+		if err := c.fly.SetMachineCordoned(ctx, machine.ID, false); err != nil {
+			return baseRes, err
+		}
 	}
 
 	if err := c.store.Update(func(s *PersistentState) {

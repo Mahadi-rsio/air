@@ -135,14 +135,14 @@ func mapGRPCError(err error) error {
 }
 
 func (s *grpcServer) GetTenantRoute(ctx context.Context, req *pb.TenantRequest) (*pb.TenantRouteResponse, error) {
-	state, port, sockDir, appPass, err := s.cp.GetTenantRouteAndCredentials(ctx, req.GetTenantId())
+	state, port, host, sockDir, appPass, err := s.cp.GetTenantRouteHostAndCredentials(ctx, req.GetTenantId())
 	if err != nil {
 		return nil, mapGRPCError(err)
 	}
 	return &pb.TenantRouteResponse{
 		TenantId:    req.GetTenantId(),
 		State:       state,
-		Host:        s.cp.backendHost,
+		Host:        host,
 		Port:        int32(port),
 		SockDir:     sockDir,
 		AppPassword: appPass,
@@ -150,7 +150,7 @@ func (s *grpcServer) GetTenantRoute(ctx context.Context, req *pb.TenantRequest) 
 }
 
 func (s *grpcServer) WakeTenant(ctx context.Context, req *pb.TenantRequest) (*pb.TenantRouteResponse, error) {
-	port, sockDir, appPass, err := s.cp.WakeTenant(ctx, req.GetTenantId())
+	port, host, sockDir, appPass, err := s.cp.WakeTenantWithHost(ctx, req.GetTenantId())
 	if err != nil {
 		return nil, mapGRPCError(err)
 	}
@@ -158,7 +158,7 @@ func (s *grpcServer) WakeTenant(ctx context.Context, req *pb.TenantRequest) (*pb
 	return &pb.TenantRouteResponse{
 		TenantId:    req.GetTenantId(),
 		State:       "ACTIVE",
-		Host:        s.cp.backendHost,
+		Host:        host,
 		Port:        int32(port),
 		SockDir:     sockDir,
 		AppPassword: appPass,
@@ -247,12 +247,9 @@ func (s *grpcServer) CreateDatabase(ctx context.Context, req *pb.CreateDatabaseR
 	if err != nil {
 		return nil, mapGRPCError(err)
 	}
+	host := s.cp.effectiveBackendHost()
 	var dsn string
 	if resp.DirectPort > 0 && resp.Username != "" {
-		host := s.cp.backendHost
-		if host == "" {
-			host = "127.0.0.1"
-		}
 		dsn = fmt.Sprintf("postgres://%s:%s@%s:%d?sslmode=disable",
 			resp.Username, resp.Password, host, resp.DirectPort)
 	}
@@ -260,7 +257,7 @@ func (s *grpcServer) CreateDatabase(ctx context.Context, req *pb.CreateDatabaseR
 		TenantId:   resp.TenantID,
 		State:      resp.State,
 		DirectPort: int32(resp.DirectPort),
-		Host:       s.cp.backendHost,
+		Host:       host,
 		User:       resp.Username,
 		Password:   resp.Password,
 		Dsn:        dsn,

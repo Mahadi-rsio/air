@@ -37,6 +37,12 @@ func main() {
 	)
 
 	ctrl := autoscaler.NewController(cfg, store, flyClient, prober)
+	socketHub := autoscaler.NewSocketMetricsHub(cfg.HighMemUtilPct)
+	ctrl.SetSocketHub(socketHub)
+	socketSrv := autoscaler.NewSocketServer(cfg.SocketAddr, cfg.InternalToken, socketHub)
+	if err := socketSrv.Start(); err != nil {
+		log.Fatalf("[air-autoscaler] failed to bind telemetry socket on %s: %v", cfg.SocketAddr, err)
+	}
 
 	reconcileCtx, cancelReconcile := context.WithTimeout(context.Background(), 20*time.Second)
 	if err := ctrl.ReconcileOnStartup(reconcileCtx, time.Now().UnixMilli()); err != nil {
@@ -51,9 +57,9 @@ func main() {
 		log.Fatalf("[air-autoscaler] failed to bind HTTP server on %s: %v", cfg.HTTPAddr, err)
 	}
 
-	log.Printf("[air-autoscaler] started (app=%s region=%s mode=%s auto_add=%v auto_remove=%v baseline=%q max_replicas=%d http=%s state_dir=%s tick=%s)",
+	log.Printf("[air-autoscaler] started (app=%s region=%s mode=%s auto_add=%v auto_remove=%v baseline=%q max_replicas=%d http=%s socket=%s state_dir=%s reconcile=%s)",
 		cfg.AppName, cfg.Region, cfg.Mode, cfg.AutoAddEnabled, cfg.AutoRemoveEnabled,
-		cfg.BaselineMachineID, cfg.MaxReplicas, httpSrv.Addr(), cfg.StateDir, cfg.TickInterval,
+		cfg.BaselineMachineID, cfg.MaxReplicas, httpSrv.Addr(), socketSrv.Addr(), cfg.StateDir, cfg.TickInterval,
 	)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -79,8 +85,11 @@ func main() {
 		select {
 		case <-ctx.Done():
 			log.Printf("[air-autoscaler] shutting down...")
+			socketSrv.Stop()
 			httpSrv.Stop()
 			os.Exit(0)
+		case <-socketHub.NotifyCh():
+			runTick()
 		case <-ticker.C:
 			runTick()
 		}

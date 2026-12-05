@@ -18,7 +18,7 @@ import (
 
 const pgSSLRequestCode = 80877103
 
-// GatewayMetrics holds the connection counts and configured limits read from /internal/v1/metrics.
+// GatewayMetrics holds the connection counts, configured limits, and optional memory stats read from /internal/v1/metrics.
 type GatewayMetrics struct {
 	Limits struct {
 		MaxClientConns       int `json:"max_client_conns"`
@@ -28,6 +28,12 @@ type GatewayMetrics struct {
 	Global struct {
 		ActiveConnections int64 `json:"active_connections"`
 	} `json:"global"`
+	Memory struct {
+		UsedBytes  uint64  `json:"used_bytes"`
+		TotalBytes uint64  `json:"total_bytes"`
+		UtilPct    float64 `json:"util_pct"`
+	} `json:"memory"`
+	ActiveTenants int `json:"active_tenants"`
 }
 
 // ReadinessCheck mirrors gateway.ReadinessCheck.

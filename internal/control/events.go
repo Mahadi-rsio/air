@@ -150,10 +150,7 @@ func toPBEvent(ev TenantEvent) *pb.TenantChangeEvent {
 }
 
 func (cp *ControlPlane) emitTenantEvent(ctx context.Context, tenantID, eventType, state string, directPort int, fencingEpoch int64) {
-	host := cp.backendHost
-	if host == "" {
-		host = "127.0.0.1"
-	}
+	host := cp.effectiveBackendHost()
 	if fencingEpoch <= 0 {
 		fencingEpoch = 1
 	}

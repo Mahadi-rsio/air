@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -180,10 +181,31 @@ func main() {
 		}
 	}()
 
+	var httpSrv *http.Server
+	if strings.TrimSpace(cfg.HTTPAddr) != "" {
+		httpSrv = &http.Server{
+			Addr:              cfg.HTTPAddr,
+			Handler:           cp.RunnerHTTPHandler(),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		go func() {
+			log.Printf("[air-server] runner HTTP listening on %s", cfg.HTTPAddr)
+			if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Printf("[air-server] runner HTTP error: %v", err)
+			}
+		}()
+	}
+	if sockAddr := strings.TrimSpace(os.Getenv("AIR_AUTOSCALER_SOCKET_ADDR")); sockAddr != "" {
+		cp.StartAutoscalerSocketReporter(ctx, sockAddr)
+	}
+
 	<-ctx.Done()
 	log.Println("[air-server] shutting down...")
 	shutCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	if httpSrv != nil {
+		_ = httpSrv.Shutdown(shutCtx)
+	}
 	grpcSrv.GracefulStop()
 	if err := cp.ShutdownActiveTenants(shutCtx); err != nil {
 		log.Printf("[air-server] shutdown active tenants error: %v", err)
