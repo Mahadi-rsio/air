@@ -14,6 +14,13 @@ const (
 	ModeEnforce      = "enforce"
 )
 
+// BurstTier defines the VM guest sizing for a burst scale-out step.
+type BurstTier struct {
+	CPUKind  string
+	CPUs     int
+	MemoryMB int
+}
+
 // Config holds runtime configuration for the standalone Fly.io gateway autoscaler.
 type Config struct {
 	AppName                string
@@ -39,6 +46,7 @@ type Config struct {
 	BurstCPUKind           string
 	BurstCPUs              int
 	BurstMemoryMB          int
+	BurstTiers             []BurstTier
 	BurstVolumeSizeGB      int
 	BurstMountPath         string
 	DrainTimeout           time.Duration
@@ -164,6 +172,9 @@ func LoadConfig() Config {
 	c.BurstCPUKind = envStr("BURST_CPU_KIND", c.BurstCPUKind)
 	c.BurstCPUs = envInt("BURST_CPUS", c.BurstCPUs, 1)
 	c.BurstMemoryMB = envInt("BURST_MEMORY_MB", c.BurstMemoryMB, 256)
+	if rawTiers := envStr("BURST_SIZE_TIERS", ""); rawTiers != "" {
+		c.BurstTiers = parseBurstTiers(rawTiers, c.BurstCPUKind)
+	}
 	c.BurstVolumeSizeGB = envInt("BURST_VOLUME_SIZE_GB", c.BurstVolumeSizeGB, 1)
 	defaultMount := "/var/lib/air-gateway"
 	if c.TargetType == "server" {
@@ -198,4 +209,43 @@ func (c Config) Validate() error {
 		return fmt.Errorf("BASELINE_MACHINE_ID is required in enforce mode")
 	}
 	return nil
+}
+
+// parseBurstTiers parses comma-separated "<cpu_kind>:<cpus>:<memory_mb>" entries
+// (or "<cpus>:<memory_mb>" using defaultCPUKind).
+func parseBurstTiers(raw, defaultCPUKind string) []BurstTier {
+	var tiers []BurstTier
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		fields := strings.Split(part, ":")
+		var kind string
+		var cpusStr, memStr string
+		switch len(fields) {
+		case 2:
+			kind = defaultCPUKind
+			cpusStr, memStr = fields[0], fields[1]
+		case 3:
+			kind = strings.TrimSpace(fields[0])
+			cpusStr, memStr = fields[1], fields[2]
+		default:
+			continue
+		}
+		if kind == "" {
+			kind = "shared"
+		}
+		cpus, err1 := strconv.Atoi(strings.TrimSpace(cpusStr))
+		memMB, err2 := strconv.Atoi(strings.TrimSpace(memStr))
+		if err1 != nil || err2 != nil || cpus < 1 || memMB < 256 {
+			continue
+		}
+		tiers = append(tiers, BurstTier{
+			CPUKind:  kind,
+			CPUs:     cpus,
+			MemoryMB: memMB,
+		})
+	}
+	return tiers
 }

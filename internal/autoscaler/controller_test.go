@@ -977,6 +977,8 @@ func TestServerMemoryScaleOutAt70Pct(t *testing.T) {
 	fly := newMockFly([]Machine{baseline}, []Volume{volume})
 	prober := newMockProber(0, 0)
 	prober.memTotalBytes = 1024 * 1024 * 1024
+	prober.memUsedBytes = 665 * 1024 * 1024
+	prober.memTotalBytes = 1024 * 1024 * 1024
 	prober.memUsedBytes = 750 * 1024 * 1024
 	prober.memUtilPct = 73.2
 
@@ -1024,6 +1026,8 @@ func TestSocketPushTriggersImmediateScaleOut(t *testing.T) {
 	baseline.Config.Mounts = []MountConfig{{Volume: volume.ID, Path: "/var/lib/air"}}
 	fly := newMockFly([]Machine{baseline}, []Volume{volume})
 	prober := newMockProber(0, 0)
+	prober.memTotalBytes = 1024 * 1024 * 1024
+	prober.memUsedBytes = 665 * 1024 * 1024
 	prober.metricsErr = context.DeadlineExceeded // HTTP polling must NOT be used when socket sample is fresh.
 
 	cfg := testConfig(t)
@@ -1078,5 +1082,92 @@ func TestSocketPushTriggersImmediateScaleOut(t *testing.T) {
 	}
 	if prober.metricsCalls != 0 {
 		t.Fatalf("expected 0 HTTP FetchMetrics polls when socket metrics are fresh, got %d", prober.metricsCalls)
+	}
+}
+
+func TestTieredBurstSizingUpTo10Machines(t *testing.T) {
+	baseline := Machine{
+		ID:     "m_baseline",
+		Region: "sin",
+		State:  "started",
+		Config: MachineConfig{
+			Image: "registry.fly.io/air-pg-server:latest",
+			Guest: GuestConfig{CPUKind: "shared", CPUs: 2, MemoryMB: 1024},
+		},
+	}
+	volume := Volume{ID: "vol_base", Name: "air_data", Region: "sin", SizeGB: 2, AttachedMachineID: "m_baseline"}
+	fly := newMockFly([]Machine{baseline}, []Volume{volume})
+	prober := newMockProber(0, 0)
+	prober.memTotalBytes = 1024 * 1024 * 1024
+	prober.memUsedBytes = 665 * 1024 * 1024
+
+	cfg := testConfig(t)
+	cfg.AppName = "air-pg-server"
+	cfg.TargetType = "server"
+	cfg.Mode = ModeEnforce
+	cfg.MaxReplicas = 10
+	cfg.HighMemUtilPct = 65
+	cfg.SustainedHighTicks = 1
+	cfg.ScaleOutCooldown = 0
+	cfg.BurstTiers = parseBurstTiers("shared:1:1024,shared:2:2048,shared:2:4096,shared:4:6144,shared:4:8192", "shared")
+	cfg.BurstVolumeSizeGB = 1
+	cfg.BurstMountPath = "/var/lib/air"
+
+	store, err := NewStore(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := NewController(cfg, store, fly, prober)
+
+	// Under 65% must not scale out.
+	prober.memUtilPct = 64.9
+	res, err := ctrl.HandleTick(context.Background(), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Action != "noop" {
+		t.Fatalf("expected noop at 64.9%% mem, got %+v", res)
+	}
+
+	// At >= 65%, scale out 9 times (reaching 10 total machines) following the tiered schedule.
+	expected := []BurstTier{
+		{CPUKind: "shared", CPUs: 1, MemoryMB: 1024},
+		{CPUKind: "shared", CPUs: 2, MemoryMB: 2048},
+		{CPUKind: "shared", CPUs: 2, MemoryMB: 4096},
+		{CPUKind: "shared", CPUs: 4, MemoryMB: 6144},
+		{CPUKind: "shared", CPUs: 4, MemoryMB: 8192},
+		{CPUKind: "shared", CPUs: 4, MemoryMB: 8192},
+		{CPUKind: "shared", CPUs: 4, MemoryMB: 8192},
+		{CPUKind: "shared", CPUs: 4, MemoryMB: 8192},
+		{CPUKind: "shared", CPUs: 4, MemoryMB: 8192},
+	}
+
+	prober.memUtilPct = 66.0
+	for i, want := range expected {
+		res, err := ctrl.HandleTick(context.Background(), int64(2000+i*1000))
+		if err != nil {
+			t.Fatalf("burst %d: %v", i+1, err)
+		}
+		if res.Action != "scale_out_admitted" {
+			t.Fatalf("burst %d: expected scale_out_admitted, got %+v", i+1, res)
+		}
+		created, ok := fly.machines[res.MachineID]
+		if !ok {
+			t.Fatalf("burst %d: machine %s missing from mock fly", i+1, res.MachineID)
+		}
+		if created.Config.Guest.CPUKind != want.CPUKind ||
+			created.Config.Guest.CPUs != want.CPUs ||
+			created.Config.Guest.MemoryMB != want.MemoryMB {
+			t.Fatalf("burst %d: got guest %+v, want %+v", i+1, created.Config.Guest, want)
+		}
+	}
+
+	// 10th machine reached: another tick at >=65% must not scale out.
+	res, err = ctrl.HandleTick(context.Background(), 20000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Action != "noop" || res.ActiveMachines != 10 {
+		t.Fatalf("expected noop at max 10 machines, got %+v", res)
 	}
 }

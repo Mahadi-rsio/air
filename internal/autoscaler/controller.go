@@ -661,7 +661,65 @@ func (c *Controller) recordTickResult(res TickResult) {
 	c.mu.Unlock()
 }
 
+func (c *Controller) nextBurstTier(machines []Machine, baselineID string) BurstTier {
+	burstCount := 0
+	for _, m := range machines {
+		if m.State == "destroyed" || m.State == "destroying" || m.ID == baselineID {
+			continue
+		}
+		burstCount++
+	}
+	if len(c.cfg.BurstTiers) == 0 {
+		return BurstTier{
+			CPUKind:  c.cfg.BurstCPUKind,
+			CPUs:     c.cfg.BurstCPUs,
+			MemoryMB: c.cfg.BurstMemoryMB,
+		}
+	}
+	idx := burstCount
+	if idx >= len(c.cfg.BurstTiers) {
+		idx = len(c.cfg.BurstTiers) - 1
+	}
+	return c.cfg.BurstTiers[idx]
+}
+
+func (c *Controller) tierForOperation(op *Operation) BurstTier {
+	tier := BurstTier{
+		CPUKind:  c.cfg.BurstCPUKind,
+		CPUs:     c.cfg.BurstCPUs,
+		MemoryMB: c.cfg.BurstMemoryMB,
+	}
+	if op == nil || op.Details == nil {
+		return tier
+	}
+	if kind, ok := op.Details["cpu_kind"].(string); ok && kind != "" {
+		tier.CPUKind = kind
+	}
+	switch v := op.Details["cpus"].(type) {
+	case int:
+		if v > 0 {
+			tier.CPUs = v
+		}
+	case float64:
+		if v > 0 {
+			tier.CPUs = int(v)
+		}
+	}
+	switch v := op.Details["memory_mb"].(type) {
+	case int:
+		if v >= 256 {
+			tier.MemoryMB = v
+		}
+	case float64:
+		if v >= 256 {
+			tier.MemoryMB = int(v)
+		}
+	}
+	return tier
+}
+
 func (c *Controller) executeScaleOut(ctx context.Context, machines []Machine, volumes []Volume, baselineID string, baseRes TickResult, nowMs int64) (TickResult, error) {
+	tier := c.nextBurstTier(machines, baselineID)
 	opID := newOpID("out")
 	if err := c.store.Update(func(s *PersistentState) {
 		s.Operations[opID] = &Operation{
@@ -672,8 +730,9 @@ func (c *Controller) executeScaleOut(ctx context.Context, machines []Machine, vo
 			UpdatedAtMs: nowMs,
 			Details: map[string]any{
 				"region":    c.cfg.Region,
-				"cpus":      c.cfg.BurstCPUs,
-				"memory_mb": c.cfg.BurstMemoryMB,
+				"cpu_kind":  tier.CPUKind,
+				"cpus":      tier.CPUs,
+				"memory_mb": tier.MemoryMB,
 			},
 		}
 	}); err != nil {
@@ -733,10 +792,10 @@ func (c *Controller) executeScaleOut(ctx context.Context, machines []Machine, vo
 		return res, nil
 	}
 
-	return c.createBurst(ctx, opID, *vol, machines, baselineID, baseRes, nowMs)
+	return c.createBurst(ctx, opID, tier, *vol, machines, baselineID, baseRes, nowMs)
 }
 
-func (c *Controller) createBurst(ctx context.Context, opID string, vol Volume, machines []Machine, baselineID string, baseRes TickResult, nowMs int64) (TickResult, error) {
+func (c *Controller) createBurst(ctx context.Context, opID string, tier BurstTier, vol Volume, machines []Machine, baselineID string, baseRes TickResult, nowMs int64) (TickResult, error) {
 
 	var baseline *Machine
 	for i := range machines {
@@ -761,7 +820,7 @@ func (c *Controller) createBurst(ctx context.Context, opID string, vol Volume, m
 		return baseRes, err
 	}
 
-	req := c.buildBurstMachineRequest(opID, vol.ID, baseline)
+	req := c.buildBurstMachineRequest(opID, vol.ID, baseline, tier)
 	created, err := c.fly.CreateMachine(ctx, req)
 	if err != nil {
 		// Ambiguous create / timeout: check existing Fly inventory before attempting another create.
@@ -815,7 +874,7 @@ func (c *Controller) createBurst(ctx context.Context, opID string, vol Volume, m
 	return c.verifyAndAdmitBurst(ctx, opID, *created, vol, baseRes, nowMs)
 }
 
-func (c *Controller) buildBurstMachineRequest(opID, volumeID string, baseline *Machine) CreateMachineRequest {
+func (c *Controller) buildBurstMachineRequest(opID, volumeID string, baseline *Machine, tier BurstTier) CreateMachineRequest {
 	image := "registry.fly.io/" + c.cfg.AppName + ":latest"
 	env := make(map[string]string)
 	var services []ServiceConfig
@@ -868,9 +927,9 @@ func (c *Controller) buildBurstMachineRequest(opID, volumeID string, baseline *M
 			Image: image,
 			Env:   env,
 			Guest: GuestConfig{
-				CPUKind:  c.cfg.BurstCPUKind,
-				CPUs:     c.cfg.BurstCPUs,
-				MemoryMB: c.cfg.BurstMemoryMB,
+				CPUKind:  tier.CPUKind,
+				CPUs:     tier.CPUs,
+				MemoryMB: tier.MemoryMB,
 			},
 			Mounts:   []MountConfig{{Volume: volumeID, Path: mountPath}},
 			Services: services,
@@ -887,7 +946,7 @@ func (c *Controller) continueScaleOut(ctx context.Context, op *Operation, machin
 	mm := findMachineForOp(machines, op)
 	mv := findVolumeForOp(volumes, op)
 	if mm == nil && mv != nil && !op.CreateAttempted && mv.AttachedMachineID == "" {
-		return c.createBurst(ctx, op.OpID, *mv, machines, baseRes.BaselineID, baseRes, nowMs)
+		return c.createBurst(ctx, op.OpID, c.tierForOperation(op), *mv, machines, baseRes.BaselineID, baseRes, nowMs)
 	}
 	if mm == nil || mv == nil {
 		_ = c.store.Update(func(s *PersistentState) {
@@ -998,13 +1057,17 @@ func (c *Controller) verifyAndAdmitBurst(ctx context.Context, opID string, machi
 		}
 		s.LastScaleOutAtMs = nowMs
 		s.SustainedHighTicks = 0
+		vmSize := fmt.Sprintf("%s-%d", c.cfg.BurstCPUKind, c.cfg.BurstCPUs)
+		if machine.Config.Guest.CPUKind != "" && machine.Config.Guest.CPUs > 0 {
+			vmSize = fmt.Sprintf("%s-%d", machine.Config.Guest.CPUKind, machine.Config.Guest.CPUs)
+		}
 		s.MachineVolumes[machine.ID] = &MachineVolume{
 			MachineID:   machine.ID,
 			VolumeID:    vol.ID,
 			Role:        "burst",
 			Region:      machine.Region,
 			SizeGB:      vol.SizeGB,
-			VMSize:      fmt.Sprintf("%s-%d", c.cfg.BurstCPUKind, c.cfg.BurstCPUs),
+			VMSize:      vmSize,
 			State:       "admitted",
 			CreatedAtMs: nowMs,
 			UpdatedAtMs: nowMs,
@@ -1174,13 +1237,17 @@ func (c *Controller) deleteStoppedBurst(ctx context.Context, burst Machine, opID
 		s.LastScaleInAtMs = nowMs
 		s.SustainedLowTicks = 0
 		if volID != "" {
+			vmSize := fmt.Sprintf("%s-%d", c.cfg.BurstCPUKind, c.cfg.BurstCPUs)
+			if burst.Config.Guest.CPUKind != "" && burst.Config.Guest.CPUs > 0 {
+				vmSize = fmt.Sprintf("%s-%d", burst.Config.Guest.CPUKind, burst.Config.Guest.CPUs)
+			}
 			s.MachineVolumes[burst.ID] = &MachineVolume{
 				MachineID:   burst.ID,
 				VolumeID:    volID,
 				Role:        "burst",
 				Region:      burst.Region,
 				SizeGB:      c.cfg.BurstVolumeSizeGB,
-				VMSize:      fmt.Sprintf("%s-%d", c.cfg.BurstCPUKind, c.cfg.BurstCPUs),
+				VMSize:      vmSize,
 				State:       "retained_detached",
 				CreatedAtMs: nowMs,
 				UpdatedAtMs: nowMs,
