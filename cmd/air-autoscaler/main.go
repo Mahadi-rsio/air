@@ -65,6 +65,60 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	if secCfg, ok := autoscaler.LoadSecondaryConfig(); ok {
+		if err := secCfg.Validate(); err != nil {
+			log.Fatalf("[air-autoscaler-secondary] invalid configuration: %v", err)
+		}
+		secStore, err := autoscaler.NewStore(secCfg.StateDir)
+		if err != nil {
+			log.Fatalf("[air-autoscaler-secondary] failed to initialize state store: %v", err)
+		}
+		secFly := autoscaler.NewHTTPFlyClient(secCfg.FlyAPIBase, secCfg.AppName, secCfg.FlyAPIToken, secCfg.FlyAPITimeout)
+		secProber := autoscaler.NewNetGatewayProber(
+			secCfg.InternalToken,
+			secCfg.GatewayPrivateHTTPPort,
+			secCfg.GatewayPGPort,
+			secCfg.GatewayTLSServerName,
+			rootCAs,
+		)
+		secCtrl := autoscaler.NewController(secCfg, secStore, secFly, secProber)
+		secReconcileCtx, cancelSecReconcile := context.WithTimeout(context.Background(), 20*time.Second)
+		if err := secCtrl.ReconcileOnStartup(secReconcileCtx, time.Now().UnixMilli()); err != nil {
+			log.Printf("[air-autoscaler:%s] startup inventory reconciliation warning: %v", secCfg.AppName, err)
+		} else {
+			log.Printf("[air-autoscaler:%s] startup inventory reconciliation complete", secCfg.AppName)
+		}
+		cancelSecReconcile()
+		log.Printf("[air-autoscaler:%s] started (region=%s mode=%s auto_add=%v baseline=%q max_replicas=%d state_dir=%s reconcile=%s)",
+			secCfg.AppName, secCfg.Region, secCfg.Mode, secCfg.AutoAddEnabled,
+			secCfg.BaselineMachineID, secCfg.MaxReplicas, secCfg.StateDir, secCfg.TickInterval,
+		)
+		go func() {
+			secTicker := time.NewTicker(secCfg.TickInterval)
+			defer secTicker.Stop()
+			runSecTick := func() {
+				tickCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+				defer cancel()
+				res, tickErr := secCtrl.HandleTick(tickCtx, time.Now().UnixMilli())
+				if tickErr != nil {
+					log.Printf("[air-autoscaler:%s] tick action=%s err=%v", secCfg.AppName, res.Action, tickErr)
+				} else if res.Action != "noop" {
+					log.Printf("[air-autoscaler:%s] tick action=%s mode=%s active=%d util=%.1f%% spare=%d op=%s machine=%s reason=%s",
+						secCfg.AppName, res.Action, res.Mode, res.ActiveMachines, res.UtilPct, res.SpareConns, res.OpID, res.MachineID, res.Reason)
+				}
+			}
+			runSecTick()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-secTicker.C:
+					runSecTick()
+				}
+			}
+		}()
+	}
+
 	ticker := time.NewTicker(cfg.TickInterval)
 	defer ticker.Stop()
 

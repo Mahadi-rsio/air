@@ -27,9 +27,10 @@ type mockFly struct {
 	mu                sync.Mutex
 	machines          map[string]Machine
 	volumes           map[string]Volume
-	createMachineErr  error
-	createMachineLeak bool // simulates timeout after Fly actually created the machine
-	createCalls       int
+	createMachineErr     error
+	createMachineLeak    bool // simulates timeout after Fly actually created the machine
+	transientVolNotFound int
+	createCalls          int
 	volumeCalls       int
 	stopCalls         int
 	deleteCalls       int
@@ -76,6 +77,10 @@ func (f *mockFly) CreateMachine(_ context.Context, req CreateMachineRequest) (*M
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.createCalls++
+	if f.transientVolNotFound > 0 {
+		f.transientVolNotFound--
+		return nil, errors.New(`fly API POST /machines failed (400): {"error":"volume not found"}`)
+	}
 	if f.createMachineErr != nil && !f.createMachineLeak {
 		return nil, f.createMachineErr
 	}
@@ -1169,5 +1174,50 @@ func TestTieredBurstSizingUpTo10Machines(t *testing.T) {
 	}
 	if res.Action != "noop" || res.ActiveMachines != 10 {
 		t.Fatalf("expected noop at max 10 machines, got %+v", res)
+	}
+}
+
+func TestCreateBurstRetriesOnVolumeNotFound(t *testing.T) {
+	baseline := Machine{
+		ID:     "m_baseline",
+		Region: "sin",
+		State:  "started",
+		Config: MachineConfig{
+			Image: "registry.fly.io/air-pg-server:latest",
+			Guest: GuestConfig{CPUKind: "shared", CPUs: 2, MemoryMB: 1024},
+		},
+	}
+	volume := Volume{ID: "vol_base", Name: "air_data", Region: "sin", SizeGB: 2, AttachedMachineID: "m_baseline"}
+	fly := newMockFly([]Machine{baseline}, []Volume{volume})
+	fly.transientVolNotFound = 2
+	prober := newMockProber(0, 0)
+	prober.memTotalBytes = 1024 * 1024 * 1024
+	prober.memUsedBytes = 750 * 1024 * 1024
+	prober.memUtilPct = 73.2
+
+	cfg := testConfig(t)
+	cfg.AppName = "air-pg-server"
+	cfg.TargetType = "server"
+	cfg.Mode = ModeEnforce
+	cfg.HighMemUtilPct = 65
+	cfg.SustainedHighTicks = 1
+	cfg.BurstTiers = parseBurstTiers("shared:1:1024", "shared")
+
+	store, err := NewStore(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := NewController(cfg, store, fly, prober)
+	ctrl.sleepFn = func(context.Context, time.Duration) error { return nil }
+
+	res, err := ctrl.HandleTick(context.Background(), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Action != "scale_out_admitted" {
+		t.Fatalf("expected scale_out_admitted after volume-not-found retries, got %+v", res)
+	}
+	if fly.createCalls != 3 {
+		t.Fatalf("expected 3 CreateMachine calls (2 retries + success), got %d", fly.createCalls)
 	}
 }

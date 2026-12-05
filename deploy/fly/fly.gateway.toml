@@ -21,7 +21,7 @@ primary_region = "sin"
   AIR_POOL_MODE = "true"
   AIR_REQUIRE_TLS = "true"
   AIR_POOL_MAX_BACKENDS = "8"
-  AIR_MAX_AGGREGATE_BACKENDS = "12"
+  AIR_MAX_AGGREGATE_BACKENDS = "4096"
   AIR_MAX_TENANT_CLIENT_CONNS = "10000"
   AIR_BILLING_ENABLED = "true"
   AIR_METERING_LOG_DIR = "/var/lib/air-gateway/metering"
@@ -32,7 +32,7 @@ primary_region = "sin"
   AIR_WRITE_BUFFER_GLOBAL_MAX = "16777216"
   AIR_WRITE_QUEUE_MAX_BYTES = "16777216"
   AIR_WRITE_BUFFER_SESSION_MAX = "2097152"
-  GOMEMLIMIT = "180MiB"
+  GOMEMLIMIT = "768MiB"
 
 [mounts]
   source = "air_gateway_metering"
@@ -99,5 +99,5 @@ primary_region = "sin"
 
 [[vm]]
   cpu_kind = "shared"
-  cpus = 1
-  memory = "256mb"
+  cpus = 2
+  memory = "1024mb"

@@ -821,7 +821,20 @@ func (c *Controller) createBurst(ctx context.Context, opID string, tier BurstTie
 	}
 
 	req := c.buildBurstMachineRequest(opID, vol.ID, baseline, tier)
-	created, err := c.fly.CreateMachine(ctx, req)
+	var created *Machine
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		created, err = c.fly.CreateMachine(ctx, req)
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "volume not found") {
+			break
+		}
+		if attempt < 4 {
+			if sleepErr := c.sleepFn(ctx, 2*time.Second); sleepErr != nil {
+				err = sleepErr
+				break
+			}
+		}
+	}
 	if err != nil {
 		// Ambiguous create / timeout: check existing Fly inventory before attempting another create.
 		if freshMachines, listErr := c.fly.ListMachines(ctx); listErr == nil {
