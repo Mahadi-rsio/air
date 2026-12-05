@@ -81,6 +81,7 @@ type Machine struct {
 type Volume struct {
 	ID                string `json:"id"`
 	Name              string `json:"name"`
+	State             string `json:"state"`
 	Region            string `json:"region"`
 	SizeGB            int    `json:"size_gb"`
 	AttachedMachineID string `json:"attached_machine_id"`

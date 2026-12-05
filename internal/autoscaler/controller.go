@@ -223,6 +223,9 @@ func findVolumeForOp(volumes []Volume, op *Operation) *Volume {
 	expectedName := "air_gw_burst_" + op.OpID
 	for i := range volumes {
 		v := &volumes[i]
+		if !isVolumeActive(*v) {
+			continue
+		}
 		if (op.OpID != "" && v.Name == expectedName) || (op.VolumeID != "" && v.ID == op.VolumeID) {
 			return v
 		}
@@ -718,6 +721,10 @@ func (c *Controller) tierForOperation(op *Operation) BurstTier {
 	return tier
 }
 
+func isVolumeActive(v Volume) bool {
+	return v.State == "" || strings.EqualFold(v.State, "created")
+}
+
 func (c *Controller) executeScaleOut(ctx context.Context, machines []Machine, volumes []Volume, baselineID string, baseRes TickResult, nowMs int64) (TickResult, error) {
 	tier := c.nextBurstTier(machines, baselineID)
 	opID := newOpID("out")
@@ -742,7 +749,7 @@ func (c *Controller) executeScaleOut(ctx context.Context, machines []Machine, vo
 	var vol *Volume
 	for i := range volumes {
 		v := &volumes[i]
-		if v.Region == c.cfg.Region && v.AttachedMachineID == "" && strings.HasPrefix(v.Name, "air_gw_burst_") {
+		if isVolumeActive(*v) && v.Region == c.cfg.Region && v.AttachedMachineID == "" && strings.HasPrefix(v.Name, "air_gw_burst_") {
 			vol = v
 			break
 		}

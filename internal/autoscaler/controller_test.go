@@ -1221,3 +1221,50 @@ func TestCreateBurstRetriesOnVolumeNotFound(t *testing.T) {
 		t.Fatalf("expected 3 CreateMachine calls (2 retries + success), got %d", fly.createCalls)
 	}
 }
+
+func TestExecuteScaleOutIgnoresDestroyedVolumes(t *testing.T) {
+	baseline := Machine{
+		ID:     "m_baseline",
+		Region: "sin",
+		State:  "started",
+		Config: MachineConfig{
+			Image: "registry.fly.io/air-pg-server:latest",
+			Guest: GuestConfig{CPUKind: "shared", CPUs: 2, MemoryMB: 1024},
+		},
+	}
+	baseVol := Volume{ID: "vol_base", Name: "air_data", State: "created", Region: "sin", SizeGB: 2, AttachedMachineID: "m_baseline"}
+	destroyedVol := Volume{ID: "vol_old_destroyed", Name: "air_gw_burst_old", State: "pending_destroy", Region: "sin", SizeGB: 1, AttachedMachineID: ""}
+	fly := newMockFly([]Machine{baseline}, []Volume{baseVol, destroyedVol})
+	prober := newMockProber(0, 0)
+	prober.memTotalBytes = 1024 * 1024 * 1024
+	prober.memUsedBytes = 750 * 1024 * 1024
+	prober.memUtilPct = 73.2
+
+	cfg := testConfig(t)
+	cfg.AppName = "air-pg-server"
+	cfg.TargetType = "server"
+	cfg.Mode = ModeEnforce
+	cfg.HighMemUtilPct = 65
+	cfg.SustainedHighTicks = 1
+	cfg.BurstTiers = parseBurstTiers("shared:1:1024", "shared")
+
+	store, err := NewStore(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := NewController(cfg, store, fly, prober)
+
+	res, err := ctrl.HandleTick(context.Background(), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Action != "scale_out_admitted" {
+		t.Fatalf("expected scale_out_admitted, got %+v", res)
+	}
+	if res.RetainedVolumeID == destroyedVol.ID {
+		t.Fatalf("must not reuse destroyed/pending_destroy volume %s", destroyedVol.ID)
+	}
+	if fly.volumeCalls != 1 {
+		t.Fatalf("expected 1 new CreateVolume call, got %d", fly.volumeCalls)
+	}
+}
