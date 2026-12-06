@@ -697,7 +697,7 @@ func (a *Agent) StartOrAdoptTenant(tenantID string, epoch int64) (*TenantRuntime
 			a.tenantMu.Unlock()
 			return nil, fmt.Errorf("pg_ctl start failed: %w (%s)", err, out)
 		}
-		if err := a.waitReady(sockDir, port, 15*time.Second); err != nil {
+		if err := a.waitReady(sockDir, port, 45*time.Second); err != nil {
 			a.tenantMu.Lock()
 			a.releaseFlockLocked(tenantID)
 			a.tenantMu.Unlock()
@@ -707,7 +707,7 @@ func (a *Agent) StartOrAdoptTenant(tenantID string, epoch int64) (*TenantRuntime
 	}
 
 	if adopted {
-		if err := a.waitReady(sockDir, port, 20*time.Second); err != nil {
+		if err := a.waitReady(sockDir, port, 30*time.Second); err != nil {
 			return nil, fmt.Errorf("tenant %s readiness check failed: %w", tenantID, err)
 		}
 	}

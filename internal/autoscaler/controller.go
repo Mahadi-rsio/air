@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -561,7 +562,7 @@ func (c *Controller) HandleTick(ctx context.Context, nowMs int64) (TickResult, e
 	} else {
 		utilPct = (float64(metrics.ActiveConns) / float64(metrics.MaxConns)) * 100.0
 		spareConns = max(0, metrics.MaxConns-int(metrics.ActiveConns))
-		isHighLoad = metrics.PeakUtilPct >= c.cfg.HighConnUtilPct || spareConns < c.cfg.MinSpareConns ||
+		isHighLoad = utilPct >= c.cfg.HighConnUtilPct || spareConns < c.cfg.MinSpareConns ||
 			(c.cfg.HighMemUtilPct > 0 && metrics.MinMemUtilPct >= c.cfg.HighMemUtilPct)
 		isLowLoad = !isHighLoad && utilPct <= c.cfg.LowConnUtilPct && spareConns >= c.cfg.MinSpareConns*2
 	}
@@ -946,6 +947,16 @@ func (c *Controller) buildBurstMachineRequest(opID, volumeID string, baseline *M
 			memLimitMiB = 180
 		}
 		env["GOMEMLIMIT"] = fmt.Sprintf("%dMiB", memLimitMiB)
+	}
+	if c.cfg.TargetType != "server" && tier.MemoryMB > 0 && env["AIR_MAX_CLIENT_CONNS"] != "" {
+		scaledMaxConns := tier.MemoryMB * 6
+		if scaledMaxConns < 2000 {
+			scaledMaxConns = 2000
+		}
+		if scaledMaxConns > 16384 {
+			scaledMaxConns = 16384
+		}
+		env["AIR_MAX_CLIENT_CONNS"] = strconv.Itoa(scaledMaxConns)
 	}
 
 	if c.cfg.TargetType == "server" {
