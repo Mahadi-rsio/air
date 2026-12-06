@@ -3,6 +3,7 @@ package gateway
 import (
 	"fmt"
 	"math"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -550,10 +551,11 @@ func (m *MetricsRegistry) ToJSON(poolSnaps []PoolTenantSnapshot, tenantFilter, u
 	m.evictExpiredLocked(now)
 
 	uptimeS := int64(time.Since(m.startedAt).Seconds())
+	memUsed, memTotal, memUtilPct := readGatewayMemoryStats()
 	var b strings.Builder
 	fmt.Fprintf(&b,
-		`{"uptime_seconds":%d,"limits":{"max_client_conns":%d,"max_tenant_client_conns":%d,"max_user_client_conns":%d},"global":{"active_connections":%d,"total_connections":%d,"rejected_connections":%d,"auth_failures":%d,"protocol_errors":%d,"rpc_errors":%d,"timeouts":%d,"pool_exhausted":%d,`,
-		uptimeS, m.maxGlobalConns, m.maxTenantConns, m.maxUserConns,
+		`{"uptime_seconds":%d,"memory":{"used_bytes":%d,"total_bytes":%d,"util_pct":%.2f},"limits":{"max_client_conns":%d,"max_tenant_client_conns":%d,"max_user_client_conns":%d},"global":{"active_connections":%d,"total_connections":%d,"rejected_connections":%d,"auth_failures":%d,"protocol_errors":%d,"rpc_errors":%d,"timeouts":%d,"pool_exhausted":%d,`,
+		uptimeS, memUsed, memTotal, memUtilPct, m.maxGlobalConns, m.maxTenantConns, m.maxUserConns,
 		m.activeGlobalConns, m.totalGlobalConns, m.rejectedGlobalConns,
 		m.authFailures.Load(), m.protocolErrors.Load(), m.rpcErrors.Load(),
 		m.timeouts.Load(), m.poolExhausted.Load(),
@@ -742,4 +744,44 @@ func (m *MetricsRegistry) ToPrometheus(poolSnaps []PoolTenantSnapshot) string {
 	prom.WriteGauge(&b, "air_gateway_route_cache_bytes", "Current cached SQL string bytes in gateway route cache", rcs.Bytes)
 
 	return b.String()
+}
+
+func readGatewayMemoryStats() (usedBytes uint64, totalBytes uint64, utilPct float64) {
+	// Prefer cgroup v2 limits when running inside a container/Firecracker VM.
+	if maxRaw, err := os.ReadFile("/sys/fs/cgroup/memory.max"); err == nil {
+		if maxVal, perr := strconv.ParseUint(strings.TrimSpace(string(maxRaw)), 10, 64); perr == nil && maxVal > 0 {
+			if curRaw, cerr := os.ReadFile("/sys/fs/cgroup/memory.current"); cerr == nil {
+				if curVal, cerr2 := strconv.ParseUint(strings.TrimSpace(string(curRaw)), 10, 64); cerr2 == nil {
+					return curVal, maxVal, (float64(curVal) / float64(maxVal)) * 100.0
+				}
+			}
+		}
+	}
+	// Fallback to /proc/meminfo.
+	raw, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0, 0, 0
+	}
+	var memTotalKB, memAvailKB uint64
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		v, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil {
+			continue
+		}
+		switch fields[0] {
+		case "MemTotal:":
+			memTotalKB = v
+		case "MemAvailable:":
+			memAvailKB = v
+		}
+	}
+	if memTotalKB == 0 {
+		return 0, 0, 0
+	}
+	usedKB := memTotalKB - memAvailKB
+	return usedKB * 1024, memTotalKB * 1024, (float64(usedKB) / float64(memTotalKB)) * 100.0
 }
