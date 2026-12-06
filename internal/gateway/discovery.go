@@ -73,9 +73,9 @@ func NewTenantDiscovery(cfg Config) (*TenantDiscovery, error) {
 	dialOpts := []grpc.DialOption{
 		dialOption,
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
-			Time:                30 * time.Second,
-			Timeout:             5 * time.Second,
-			PermitWithoutStream: true,
+			Time:                60 * time.Second,
+			Timeout:             30 * time.Second,
+			PermitWithoutStream: false,
 		}),
 	}
 	if strings.Contains(target, ".internal") && !strings.Contains(target, ":///") {
@@ -321,7 +321,7 @@ func appendDBInfoJSON(b *strings.Builder, d *pb.DatabaseInfo) {
 }
 
 func (d *TenantDiscovery) CreateDatabase(tenantID, accountID, idemKey string) (int, string, bool) {
-	ctx, cancel := d.withCtx(context.Background(), 90*time.Second)
+	ctx, cancel := d.withCtx(context.Background(), 110*time.Second)
 	defer cancel()
 	resp, err := d.client.CreateDatabase(ctx, &pb.CreateDatabaseRequest{
 		TenantId:       tenantID,

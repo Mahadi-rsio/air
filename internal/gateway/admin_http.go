@@ -71,7 +71,7 @@ func (s *AdminHTTPServer) Start() error {
 		Handler:           http.HandlerFunc(s.serveHTTP),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      65 * time.Second,
+		WriteTimeout:      120 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
 	go func() {
