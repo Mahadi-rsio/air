@@ -878,7 +878,13 @@ func (cp *ControlPlane) rollbackOp(ctx context.Context, opID int64, tenantID str
 
 // RecoverProvisioningOperations reconciles incomplete provisioning/deletion operations after a crash or restart.
 func (cp *ControlPlane) RecoverProvisioningOperations(ctx context.Context) (int, error) {
-	rows, err := cp.db.Query(ctx, `SELECT op_id, tenant_id, state FROM provisioning_ops WHERE state IN ('REQUESTED', 'CLAIMED', 'ACTIVATING', 'DELETING') ORDER BY op_id ASC`)
+	query := `SELECT op_id, tenant_id, state FROM provisioning_ops WHERE state IN ('REQUESTED', 'CLAIMED', 'ACTIVATING', 'DELETING') ORDER BY op_id ASC`
+	if cp.externalMeta {
+		// In multi-server mode with shared external metadata, another healthy replica may be actively
+		// provisioning a tenant right now. Only recover ops that have been stale for >2 minutes.
+		query = `SELECT op_id, tenant_id, state FROM provisioning_ops WHERE state IN ('REQUESTED', 'CLAIMED', 'ACTIVATING', 'DELETING') AND updated_at < now() - interval '2 minutes' ORDER BY op_id ASC`
+	}
+	rows, err := cp.db.Query(ctx, query)
 	if err != nil {
 		return 0, err
 	}
@@ -1118,6 +1124,21 @@ func (cp *ControlPlane) TouchTenantActivityBatch(tenantIDs []string) {
 		}
 	}
 	cp.activityMu.Unlock()
+	if cp.externalMeta && cp.db != nil {
+		ids := make([]string, 0, len(tenantIDs))
+		for _, id := range tenantIDs {
+			if id != "" {
+				ids = append(ids, id)
+			}
+		}
+		if len(ids) > 0 {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				_, _ = cp.db.Exec(ctx, `UPDATE clusters SET updated_at = now() WHERE tenant_id = ANY($1) AND state = 'ACTIVE'`, ids)
+			}()
+		}
+	}
 }
 
 // GetTenantRouteAndCredentials resolves tenant state, backend endpoint, and decrypted app_user password.
@@ -1552,22 +1573,27 @@ func (cp *ControlPlane) SuspendIdleTenants(ctx context.Context, idleTimeout time
 		return 0, nil
 	}
 	myHost := cp.effectiveBackendHost()
-	rows, err := cp.db.Query(ctx, `SELECT tenant_id FROM clusters WHERE state = 'ACTIVE' AND COALESCE(backend_host, '') IN ('', $1)`, myHost)
+	rows, err := cp.db.Query(ctx, `SELECT tenant_id, updated_at FROM clusters WHERE state = 'ACTIVE' AND COALESCE(backend_host, '') IN ('', $1)`, myHost)
 	if err != nil {
 		return 0, err
 	}
-	var activeIDs []string
+	type activeTenant struct {
+		tid       string
+		updatedAt time.Time
+	}
+	var activeIDs []activeTenant
 	for rows.Next() {
-		var tid string
-		if scanErr := rows.Scan(&tid); scanErr == nil {
-			activeIDs = append(activeIDs, tid)
+		var item activeTenant
+		if scanErr := rows.Scan(&item.tid, &item.updatedAt); scanErr == nil {
+			activeIDs = append(activeIDs, item)
 		}
 	}
 	rows.Close()
 
 	now := time.Now()
 	suspended := 0
-	for _, tid := range activeIDs {
+	for _, item := range activeIDs {
+		tid := item.tid
 		cp.activityMu.Lock()
 		if cp.lastActivity == nil {
 			cp.lastActivity = make(map[string]time.Time)
@@ -1577,6 +1603,10 @@ func (cp *ControlPlane) SuspendIdleTenants(ctx context.Context, idleTimeout time
 			cp.lastActivity[tid] = now
 			cp.activityMu.Unlock()
 			continue
+		}
+		if cp.externalMeta && item.updatedAt.After(last) {
+			last = item.updatedAt
+			cp.lastActivity[tid] = last
 		}
 		cp.activityMu.Unlock()
 

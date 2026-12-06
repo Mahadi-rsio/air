@@ -576,7 +576,7 @@ func (d *TenantDiscovery) touchLoop(ctx context.Context) {
 			d.pendingTouches = make(map[string]struct{})
 			d.touchMu.Unlock()
 
-			rpcCtx, cancel := d.withCtx(ctx, 2*time.Second)
+			rpcCtx, cancel := d.withCtx(ctx, 5*time.Second)
 			_, err := d.client.BatchTouchActivity(rpcCtx, &pb.BatchTouchActivityRequest{TenantIds: batch})
 			cancel()
 			if err != nil && d.running.Load() {
