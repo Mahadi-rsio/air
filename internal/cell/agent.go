@@ -508,16 +508,38 @@ supautils.restrict_extension_versions = 'error'
 		}
 		sslCAConf = fmt.Sprintf("ssl_ca_file = '%s'\n", sslCAFile)
 	}
+	pgMaxConns := strings.TrimSpace(os.Getenv("AIR_PG_MAX_CONNECTIONS"))
+	if pgMaxConns == "" {
+		pgMaxConns = "100"
+	}
+	pgSharedBuffers := strings.TrimSpace(os.Getenv("AIR_PG_SHARED_BUFFERS"))
+	if pgSharedBuffers == "" {
+		pgSharedBuffers = "32MB"
+	}
+	pgWorkMem := strings.TrimSpace(os.Getenv("AIR_PG_WORK_MEM"))
+	if pgWorkMem == "" {
+		pgWorkMem = "4MB"
+	}
+	pgMaintWorkMem := strings.TrimSpace(os.Getenv("AIR_PG_MAINTENANCE_WORK_MEM"))
+	if pgMaintWorkMem == "" {
+		pgMaintWorkMem = "16MB"
+	}
+	pgWalBuffers := strings.TrimSpace(os.Getenv("AIR_PG_WAL_BUFFERS"))
+	if pgWalBuffers == "" {
+		pgWalBuffers = "8MB"
+	}
 	conf := fmt.Sprintf(`listen_addresses = '%s'
 port = %d
 unix_socket_directories = '%s'
-max_connections = 100
-max_prepared_transactions = 16
-shared_buffers = 32MB
-work_mem = 4MB
-maintenance_work_mem = 16MB
-effective_cache_size = 384MB
-wal_buffers = 8MB
+max_connections = %s
+max_prepared_transactions = 8
+shared_buffers = %s
+work_mem = %s
+maintenance_work_mem = %s
+effective_cache_size = 128MB
+wal_buffers = %s
+max_worker_processes = 2
+autovacuum_max_workers = 1
 checkpoint_completion_target = 0.9
 random_page_cost = 1.1
 effective_io_concurrency = 32
@@ -535,7 +557,7 @@ ssl_key_file = '%s'
 %sssl_min_protocol_version = 'TLSv1.2'
 logging_collector = off
 shared_preload_libraries = '%s'
-%s%s`, listenAddr, port, sockDir, summarizeLine, walSpoolDir, sslCert, sslKey, sslCAConf, sharedLibs, supautilsConf, smgrConf)
+%s%s`, listenAddr, port, sockDir, pgMaxConns, pgSharedBuffers, pgWorkMem, pgMaintWorkMem, pgWalBuffers, summarizeLine, walSpoolDir, sslCert, sslKey, sslCAConf, sharedLibs, supautilsConf, smgrConf)
 	if err := os.WriteFile(filepath.Join(pgData, "postgresql.conf"), []byte(conf), 0o600); err != nil {
 		return err
 	}

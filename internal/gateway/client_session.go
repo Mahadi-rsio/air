@@ -118,6 +118,13 @@ func HandleClientConnectionWithLifecycle(
 	defer metrics.ReleaseGlobal()
 	defer conn.Close()
 
+	// Cap per-connection kernel TCP socket buffers to keep cgroup RAM low at high concurrency.
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetReadBuffer(16384)
+		_ = tc.SetWriteBuffer(16384)
+	}
+
 	if cfg.AuthTimeoutMS > 0 {
 		_ = conn.SetDeadline(time.Now().Add(time.Duration(cfg.AuthTimeoutMS) * time.Millisecond))
 	}

@@ -304,6 +304,20 @@ func (st *clientSessionState) isBackendInFlight() bool {
 	return st.backendInFlightAtom.Load()
 }
 
+func (st *clientSessionState) setClientStmt(name string, def PreparedDef) {
+	if st.clientStmts == nil {
+		st.clientStmts = make(map[string]PreparedDef)
+	}
+	st.clientStmts[name] = def
+}
+
+func (st *clientSessionState) setClientPortal(name, query string) {
+	if st.clientPortals == nil {
+		st.clientPortals = make(map[string]string)
+	}
+	st.clientPortals[name] = query
+}
+
 func (st *clientSessionState) applySessionVar(key, val string) {
 	if st.txStatus == 'T' {
 		if st.pendingResetKeys != nil {
@@ -316,6 +330,9 @@ func (st *clientSessionState) applySessionVar(key, val string) {
 		return
 	}
 	if st.txStatus == 'I' {
+		if st.sessionVars == nil {
+			st.sessionVars = make(map[string]string)
+		}
 		st.sessionVars[key] = val
 	}
 }
@@ -363,6 +380,9 @@ func (st *clientSessionState) finalizeTxSessionVars(hadErr, sawRollbackTag bool)
 		}
 		clear(st.pendingResetKeys)
 		for k, v := range st.pendingSessionVars {
+			if st.sessionVars == nil {
+				st.sessionVars = make(map[string]string)
+			}
 			st.sessionVars[k] = v
 		}
 		clear(st.pendingSessionVars)
@@ -1885,13 +1905,13 @@ func (p *TenantPool) handleSimpleQuery(st *clientSessionState, mbody []byte) boo
 		clientName, typeList, innerQ := sm[1], sm[2], sm[3]
 		globalName := virtualPreparedStmtName(innerQ, nil, typeList, true)
 		if st.currentBackend != nil && st.currentBackend.PreparedStmts != nil && st.currentBackend.PreparedStmts.Contains(globalName) {
-			st.clientStmts[clientName] = PreparedDef{
+			st.setClientStmt(clientName, PreparedDef{
 				ClientName: clientName,
 				GlobalName: globalName,
 				TypeList:   typeList,
 				Query:      innerQ,
 				IsSQLPrep:  true,
-			}
+			})
 			if _, err := st.client.Write(BuildPGMessage('C', appendCStr(nil, "PREPARE"))); err != nil {
 				return false
 			}
@@ -1915,13 +1935,13 @@ func (p *TenantPool) handleSimpleQuery(st *clientSessionState, mbody []byte) boo
 			return ioOK
 		}
 		if !hadErr {
-			st.clientStmts[clientName] = PreparedDef{
+			st.setClientStmt(clientName, PreparedDef{
 				ClientName: clientName,
 				GlobalName: globalName,
 				TypeList:   typeList,
 				Query:      innerQ,
 				IsSQLPrep:  true,
-			}
+			})
 			if st.currentBackend != nil {
 				if st.currentBackend.PreparedStmts == nil {
 					st.currentBackend.PreparedStmts = NewPreparedStmtLRU(DefaultBackendPreparedStmtCap)
@@ -2530,7 +2550,7 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 				if len(pendingParses) > 0 {
 					op := pendingParses[0]
 					pendingParses = pendingParses[1:]
-					st.clientStmts[op.cname] = op.def
+					st.setClientStmt(op.cname, op.def)
 					targetB.PreparedStmts.Add(op.gname)
 				}
 			case '3': // CloseComplete
@@ -2549,7 +2569,7 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 						pendingSQLCmds = pendingSQLCmds[1:]
 						switch op.kind {
 						case stmtOpSQLPrepare:
-							st.clientStmts[op.cname] = op.def
+							st.setClientStmt(op.cname, op.def)
 							targetB.PreparedStmts.Add(op.gname)
 						case stmtOpDeallocAll:
 							clear(st.clientStmts)
@@ -2643,7 +2663,7 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 				}
 				batchStmts[cname] = def
 				if !isReadBackend && !isSQLPrep && targetB.PreparedStmts.Contains(gname) {
-					st.clientStmts[cname] = def
+					st.setClientStmt(cname, def)
 					synthTr.synthBefore[len(synthTr.steps)]++
 					continue
 				}
@@ -2659,9 +2679,7 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 				pname := ReadCStr(bb, &off)
 				sname := ReadCStr(bb, &off)
 				if def, ok := batchStmts[sname]; ok {
-					if st.clientPortals != nil {
-						st.clientPortals[pname] = def.Query
-					}
+					st.setClientPortal(pname, def.Query)
 					if isDiscardOrResetSQL(def.Query) {
 						targetB.ReadWatermark = ""
 						targetB.NeedsReset = true
@@ -3154,23 +3172,18 @@ func (p *TenantPool) ServeClientWithPostAuth(client net.Conn, startupUser, expec
 	sessCtx, sessCancel := context.WithCancel(baseCtx)
 
 	st := &clientSessionState{
-		client:             client,
-		startupUser:        startupUser,
-		clientID:           clientID,
-		gwPID:              gwPID,
-		gwSecret:           gwSecret,
-		metrics:            metrics,
-		cancelReg:          cancelReg,
-		sessionCtx:         sessCtx,
-		sessionCancel:      sessCancel,
-		sessionVars:        make(map[string]string),
-		pendingSessionVars: make(map[string]string),
-		pendingResetKeys:   make(map[string]struct{}),
-		clientStmts:        make(map[string]PreparedDef),
-		clientPortals:      make(map[string]string),
-		txStatus:           'I',
-		bufTracker:         tracker,
-		touchActivity:      touchActivity,
+		client:        client,
+		startupUser:   startupUser,
+		clientID:      clientID,
+		gwPID:         gwPID,
+		gwSecret:      gwSecret,
+		metrics:       metrics,
+		cancelReg:     cancelReg,
+		sessionCtx:    sessCtx,
+		sessionCancel: sessCancel,
+		txStatus:      'I',
+		bufTracker:    tracker,
+		touchActivity: touchActivity,
 	}
 	if cancelReg != nil {
 		cancelReg.RegisterSession(gwPID, gwSecret, st.cancelActiveQuery)

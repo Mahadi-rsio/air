@@ -78,8 +78,9 @@ func NewTenantDiscovery(cfg Config) (*TenantDiscovery, error) {
 			PermitWithoutStream: true,
 		}),
 	}
-	if strings.Contains(target, ".internal") && !strings.HasPrefix(target, "dns:///") {
-		target = "dns:///" + target
+	if strings.Contains(target, ".internal") && !strings.Contains(target, ":///") {
+		ensureAirDNSResolverRegistered()
+		target = airDNSScheme + ":///" + target
 		dialOpts = append(dialOpts, grpc.WithDefaultServiceConfig(`{"loadBalancingConfig":[{"round_robin":{}}]}`))
 	}
 	conn, err := grpc.NewClient(target, dialOpts...)

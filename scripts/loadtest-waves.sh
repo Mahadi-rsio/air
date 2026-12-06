@@ -61,7 +61,7 @@ if [[ -z "${AIR_INTERNAL_TOKEN:-}" ]]; then
 fi
 
 echo "==> Clearing any stale autoscaler state and restarting $AUTOSCALER_APP..."
-"$FLY_BIN" ssh console --app "$AUTOSCALER_APP" --machine "$AUTOSCALER_ID" -C 'sh -c "rm -f /var/lib/air-autoscaler/autoscaler_state.json /var/lib/air-autoscaler/state.json"' >/dev/null || true
+"$FLY_BIN" ssh console --app "$AUTOSCALER_APP" --machine "$AUTOSCALER_ID" -C 'sh -c "rm -f /var/lib/air-autoscaler/autoscaler_state.json /var/lib/air-autoscaler/state.json /var/lib/air-autoscaler/gateway/autoscaler_state.json /var/lib/air-autoscaler/gateway/state.json"' >/dev/null || true
 "$FLY_BIN" machine restart "$AUTOSCALER_ID" --app "$AUTOSCALER_APP" >/dev/null
 
 if ! "$FLY_BIN" status --app "$LOADGEN_APP" >/dev/null 2>&1; then
@@ -89,7 +89,7 @@ echo "==> Uploading wave-loadtest binary to $LOADGEN_ID..."
 "$FLY_BIN" ssh console --app "$LOADGEN_APP" --machine "$LOADGEN_ID" -C 'sh -c "cat > /usr/local/bin/wave-loadtest && chmod +x /usr/local/bin/wave-loadtest"' < "$BIN_PATH"
 
 echo "==> Running wave load test (wave_size=$WAVE_SIZE interval=$WAVE_INTERVAL max_waves=$MAX_WAVES conns_per_db=$CONNS_PER_DB)..."
-"$FLY_BIN" ssh console --app "$LOADGEN_APP" --machine "$LOADGEN_ID" -C "sh -c 'AIR_INTERNAL_TOKEN=$AIR_INTERNAL_TOKEN /usr/local/bin/wave-loadtest -url https://air-pg-gateway.fly.dev -host air-pg-gateway.internal -port 5432 -prefix $PREFIX -wave-size $WAVE_SIZE -wave-interval $WAVE_INTERVAL -max-waves $MAX_WAVES -conns $CONNS_PER_DB -think $THINK -dial-conc $DIAL_CONC -create-conc $CREATE_CONC'"
+"$FLY_BIN" ssh console --app "$LOADGEN_APP" --machine "$LOADGEN_ID" -C "sh -c 'AIR_INTERNAL_TOKEN=$AIR_INTERNAL_TOKEN /usr/local/bin/wave-loadtest -url ${GATEWAY_HTTP_URL:-http://air-pg-gateway.internal:8082} -host air-pg-gateway.internal -port 5432 -prefix $PREFIX -wave-size $WAVE_SIZE -wave-interval $WAVE_INTERVAL -max-waves $MAX_WAVES -conns $CONNS_PER_DB -think $THINK -dial-conc $DIAL_CONC -create-conc $CREATE_CONC'"
 
 echo ""
 echo "==> Final $SERVER_APP machines:"
