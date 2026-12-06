@@ -88,8 +88,24 @@ echo "==> Loadgen machine ID: $LOADGEN_ID"
 echo "==> Uploading wave-loadtest binary to $LOADGEN_ID..."
 "$FLY_BIN" ssh console --app "$LOADGEN_APP" --machine "$LOADGEN_ID" -C 'sh -c "cat > /usr/local/bin/wave-loadtest && chmod +x /usr/local/bin/wave-loadtest"' < "$BIN_PATH"
 
-echo "==> Running wave load test (wave_size=$WAVE_SIZE interval=$WAVE_INTERVAL max_waves=$MAX_WAVES conns_per_db=$CONNS_PER_DB)..."
-"$FLY_BIN" ssh console --app "$LOADGEN_APP" --machine "$LOADGEN_ID" -C "sh -c 'AIR_INTERNAL_TOKEN=$AIR_INTERNAL_TOKEN /usr/local/bin/wave-loadtest -url ${GATEWAY_HTTP_URL:-http://air-pg-gateway.internal:8082} -host air-pg-gateway.internal -port 5432 -prefix $PREFIX -wave-size $WAVE_SIZE -wave-interval $WAVE_INTERVAL -max-waves $MAX_WAVES -conns $CONNS_PER_DB -think $THINK -dial-conc $DIAL_CONC -create-conc $CREATE_CONC'"
+echo "==> Running wave load test detached on $LOADGEN_ID (wave_size=$WAVE_SIZE interval=$WAVE_INTERVAL max_waves=$MAX_WAVES conns_per_db=$CONNS_PER_DB)..."
+"$FLY_BIN" ssh console --app "$LOADGEN_APP" --machine "$LOADGEN_ID" -C "sh -c 'nohup env AIR_INTERNAL_TOKEN=$AIR_INTERNAL_TOKEN /usr/local/bin/wave-loadtest -url ${GATEWAY_HTTP_URL:-http://air-pg-gateway.internal:8082} -host air-pg-gateway.internal -port 5432 -prefix $PREFIX -wave-size $WAVE_SIZE -wave-interval $WAVE_INTERVAL -max-waves $MAX_WAVES -conns $CONNS_PER_DB -think $THINK -dial-conc $DIAL_CONC -create-conc $CREATE_CONC > /tmp/wave-loadtest.log 2>&1 < /dev/null & echo \$! > /tmp/wave-loadtest.pid'"
+
+LAST_LINE=0
+while true; do
+  STATUS="$("$FLY_BIN" ssh console --app "$LOADGEN_APP" --machine "$LOADGEN_ID" -C "sh -c 'pid=\$(cat /tmp/wave-loadtest.pid 2>/dev/null || true); if [ -n \"\$pid\" ] && kill -0 \"\$pid\" 2>/dev/null; then echo RUNNING; else echo DONE; fi; wc -l < /tmp/wave-loadtest.log 2>/dev/null || echo 0'" 2>/dev/null | tr -d '\r')"
+  STATE="$(echo "$STATUS" | head -n1)"
+  TOTAL="$(echo "$STATUS" | tail -n1)"
+  if [[ "$TOTAL" =~ ^[0-9]+$ ]] && (( TOTAL > LAST_LINE )); then
+    START=$((LAST_LINE + 1))
+    "$FLY_BIN" ssh console --app "$LOADGEN_APP" --machine "$LOADGEN_ID" -C "sh -c 'sed -n \"${START},${TOTAL}p\" /tmp/wave-loadtest.log'" 2>/dev/null || true
+    LAST_LINE="$TOTAL"
+  fi
+  if [[ "$STATE" == "DONE" ]]; then
+    break
+  fi
+  sleep 10
+done
 
 echo ""
 echo "==> Final $SERVER_APP machines:"

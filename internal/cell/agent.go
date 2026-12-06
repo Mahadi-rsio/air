@@ -355,6 +355,7 @@ func (a *Agent) ActivateCluster(tenantID, appPassword string, epoch int64) (*Ten
 	quotedRole := pgx.Identifier{tenantID}.Sanitize()
 	quotedDB := pgx.Identifier{tenantID}.Sanitize()
 	sqlStmts := []string{
+		`SET statement_timeout = 0`,
 		`SET password_encryption = 'scram-sha-256'`,
 		fmt.Sprintf(`DO $$ BEGIN
 			IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '%s') THEN
