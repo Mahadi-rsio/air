@@ -54,8 +54,9 @@ type Config struct {
 	ReadinessRetryInterval time.Duration
 	GatewayPrivateHTTPPort int
 	GatewayPGPort          int
-	GatewayTLSServerName   string
-	GatewayTLSCAPath       string
+	GatewayTLSServerName         string
+	GatewayTLSCAPath             string
+	GatewayTLSInsecureSkipVerify bool
 	StateDir               string
 	HTTPAddr               string
 	SocketAddr             string
@@ -248,6 +249,7 @@ func loadConfigWithPrefix(prefix string) Config {
 	c.GatewayPGPort = pInt("GATEWAY_PG_PORT", c.GatewayPGPort, 1)
 	c.GatewayTLSServerName = pStr("AIR_GATEWAY_TLS_SERVER_NAME", c.AppName+".fly.dev")
 	c.GatewayTLSCAPath = pStr("AIR_GATEWAY_TLS_CA", "")
+	c.GatewayTLSInsecureSkipVerify = pBool("AIR_GATEWAY_TLS_INSECURE_SKIP_VERIFY", false)
 	c.HTTPAddr = envStr("AUTOSCALER_HTTP_ADDR", c.HTTPAddr)
 	c.SocketAddr = envStr("AUTOSCALER_SOCKET_ADDR", c.SocketAddr)
 	c.TickInterval = time.Duration(pInt("AUTOSCALER_TICK_INTERVAL_SEC", int(c.TickInterval.Seconds()), 1)) * time.Second

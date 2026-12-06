@@ -465,7 +465,13 @@ func (c *Controller) HandleTick(ctx context.Context, nowMs int64) (TickResult, e
 	c.lastError = ""
 	c.mu.Unlock()
 
-	recoveryResult := TickResult{Mode: c.cfg.Mode, BaselineID: baselineID}
+	startedCount := 0
+	for _, m := range machines {
+		if m.State == "started" && !m.Cordoned {
+			startedCount++
+		}
+	}
+	recoveryResult := TickResult{Mode: c.cfg.Mode, ActiveMachines: startedCount, BaselineID: baselineID}
 	if c.cfg.Mode == ModeEnforce {
 		if pending := c.store.PendingScaleInOps(); len(pending) > 0 {
 			res, err := c.resumeScaleIn(ctx, pending[0], machines, recoveryResult, nowMs)
@@ -926,6 +932,14 @@ func (c *Controller) buildBurstMachineRequest(opID, volumeID string, baseline *M
 		}
 	}
 
+	if tier.MemoryMB > 0 && env["GOMEMLIMIT"] != "" {
+		memLimitMiB := tier.MemoryMB * 75 / 100
+		if memLimitMiB < 180 {
+			memLimitMiB = 180
+		}
+		env["GOMEMLIMIT"] = fmt.Sprintf("%dMiB", memLimitMiB)
+	}
+
 	if c.cfg.TargetType == "server" {
 		if env["AIR_HTTP_ADDR"] == "" {
 			env["AIR_HTTP_ADDR"] = fmt.Sprintf("[::]:%d", c.cfg.GatewayPrivateHTTPPort)
@@ -986,20 +1000,29 @@ func (c *Controller) continueScaleOut(ctx context.Context, op *Operation, machin
 
 func (c *Controller) verifyAndAdmitBurst(ctx context.Context, opID string, machine Machine, vol Volume, baseRes TickResult, nowMs int64) (TickResult, error) {
 	subsystemsOK := false
+	var readinessDetail string
 	for attempt := 0; attempt < c.cfg.ReadinessMaxAttempts; attempt++ {
 		rep, err := c.prober.CheckReadiness(ctx, machine)
-		if err == nil && rep != nil {
+		if err != nil {
+			readinessDetail = err.Error()
+		} else if rep != nil {
 			if c.cfg.TargetType == "server" {
 				if rep.Ready || rep.Status == "ok" {
 					subsystemsOK = true
 					break
 				}
+				readinessDetail = fmt.Sprintf("status=%s ready=%v", rep.Status, rep.Ready)
 			} else {
 				checks := rep.Checks
 				if checks["tls"].OK && checks["discovery"].OK && checks["backends"].OK && checks["metering"].OK {
 					subsystemsOK = true
 					break
 				}
+				readinessDetail = fmt.Sprintf("tls=%v(%s) discovery=%v(%s) backends=%v(%s) metering=%v(%s)",
+					checks["tls"].OK, checks["tls"].Detail,
+					checks["discovery"].OK, checks["discovery"].Detail,
+					checks["backends"].OK, checks["backends"].Detail,
+					checks["metering"].OK, checks["metering"].Detail)
 			}
 		}
 		if attempt+1 < c.cfg.ReadinessMaxAttempts {
@@ -1010,25 +1033,42 @@ func (c *Controller) verifyAndAdmitBurst(ctx context.Context, opID string, machi
 	}
 
 	meteringOK := c.cfg.TargetType == "server"
+	var meteringDetail string
 	if !meteringOK && subsystemsOK {
 		ms, err := c.prober.CheckMeteringStatus(ctx, machine)
-		if err == nil && ms != nil && ms.BillingEnabled && ms.Writable && ms.SinkConfigured && ms.SinkHealthy && !ms.Blocked {
+		if err != nil {
+			meteringDetail = err.Error()
+		} else if ms != nil && ms.BillingEnabled && ms.Writable && ms.SinkConfigured && ms.SinkHealthy && !ms.Blocked {
 			meteringOK = true
+		} else if ms != nil {
+			meteringDetail = fmt.Sprintf("billing=%v writable=%v sink_cfg=%v sink_healthy=%v blocked=%v err=%q",
+				ms.BillingEnabled, ms.Writable, ms.SinkConfigured, ms.SinkHealthy, ms.Blocked, ms.LastError)
 		}
 	}
 
 	tlsPGOK := c.cfg.TargetType == "server"
+	var tlsDetail string
 	if !tlsPGOK && subsystemsOK && meteringOK {
 		if err := c.prober.VerifyPostgresTLS(ctx, machine); err == nil {
 			tlsPGOK = true
+		} else {
+			tlsDetail = err.Error()
 		}
 	}
 
 	if !subsystemsOK || !meteringOK || !tlsPGOK {
+		failReason := fmt.Sprintf("burst verification failed (subsystems=%v metering=%v tls_pg=%v)", subsystemsOK, meteringOK, tlsPGOK)
+		if !subsystemsOK && readinessDetail != "" {
+			failReason += " readiness: " + readinessDetail
+		} else if !meteringOK && meteringDetail != "" {
+			failReason += " metering: " + meteringDetail
+		} else if !tlsPGOK && tlsDetail != "" {
+			failReason += " tls_pg: " + tlsDetail
+		}
 		_ = c.store.Update(func(s *PersistentState) {
 			if op := s.Operations[opID]; op != nil {
 				op.State = OpStateMachineCreated
-				op.LastError = fmt.Sprintf("burst verification failed (subsystems=%v metering=%v tls_pg=%v)", subsystemsOK, meteringOK, tlsPGOK)
+				op.LastError = failReason
 				op.UpdatedAtMs = nowMs
 			}
 		})
@@ -1036,6 +1076,7 @@ func (c *Controller) verifyAndAdmitBurst(ctx context.Context, opID string, machi
 		res.Action = "scale_out_failed_readiness"
 		res.OpID = opID
 		res.MachineID = machine.ID
+		res.Reason = failReason
 		return res, nil
 	}
 

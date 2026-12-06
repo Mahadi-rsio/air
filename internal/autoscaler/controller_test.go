@@ -1268,3 +1268,75 @@ func TestExecuteScaleOutIgnoresDestroyedVolumes(t *testing.T) {
 		t.Fatalf("expected 1 new CreateVolume call, got %d", fly.volumeCalls)
 	}
 }
+
+func TestGatewayBurstScalesGoMemLimitAndReportsReadinessReason(t *testing.T) {
+	baseline := Machine{
+		ID:     "m_baseline",
+		Region: "sin",
+		State:  "started",
+		Config: MachineConfig{
+			Image: "registry.fly.io/air-pg-gateway:latest",
+			Env: map[string]string{
+				"GOMEMLIMIT": "180MiB",
+			},
+			Guest: GuestConfig{CPUKind: "shared", CPUs: 1, MemoryMB: 256},
+		},
+	}
+	volume := Volume{ID: "vol_base", Name: "air_gateway_metering", Region: "sin", State: "created", SizeGB: 1, AttachedMachineID: "m_baseline"}
+	fly := newMockFly([]Machine{baseline}, []Volume{volume})
+	prober := newMockProber(100, 1000)
+	prober.memTotalBytes = 256 * 1024 * 1024
+	prober.memUsedBytes = 180 * 1024 * 1024
+	prober.memUtilPct = 70.3
+	prober.tlsErr = errors.New("x509: certificate signed by unknown authority")
+
+	cfg := testConfig(t)
+	cfg.AppName = "air-pg-gateway"
+	cfg.TargetType = "gateway"
+	cfg.Mode = ModeEnforce
+	cfg.HighMemUtilPct = 65
+	cfg.SustainedHighTicks = 1
+	cfg.ScaleOutCooldown = 0
+	cfg.BurstTiers = parseBurstTiers("shared:2:1024,shared:2:2048", "shared")
+
+	store, err := NewStore(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := NewController(cfg, store, fly, prober)
+
+	// Tick 1: TLS verification fails -> reason must include tls_pg error and GOMEMLIMIT must be scaled to 768MiB.
+	res, err := ctrl.HandleTick(context.Background(), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Action != "scale_out_failed_readiness" {
+		t.Fatalf("expected scale_out_failed_readiness, got %+v", res)
+	}
+	if !strings.Contains(res.Reason, "tls_pg: x509: certificate signed by unknown authority") {
+		t.Fatalf("expected detailed tls_pg reason, got %q", res.Reason)
+	}
+	burstMachine := fly.machines[res.MachineID]
+	if got := burstMachine.Config.Env["GOMEMLIMIT"]; got != "768MiB" {
+		t.Fatalf("expected 1GB burst GOMEMLIMIT=768MiB, got %q", got)
+	}
+
+	// Tick 2: continueScaleOut must preserve non-zero ActiveMachines instead of logging active=0.
+	res2, err := ctrl.HandleTick(context.Background(), 2000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.Action != "scale_out_failed_readiness" || res2.ActiveMachines < 1 {
+		t.Fatalf("expected scale_out_failed_readiness with ActiveMachines>=1, got %+v", res2)
+	}
+
+	// Tick 3: once TLS succeeds, burst is admitted cleanly.
+	prober.tlsErr = nil
+	res3, err := ctrl.HandleTick(context.Background(), 3000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res3.Action != "scale_out_admitted" || res3.ActiveMachines < 1 {
+		t.Fatalf("expected scale_out_admitted with ActiveMachines>=1, got %+v", res3)
+	}
+}

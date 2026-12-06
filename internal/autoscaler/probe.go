@@ -95,12 +95,13 @@ type GatewayProber interface {
 
 // NetGatewayProber implements GatewayProber over Fly 6PN private IPv6 networking.
 type NetGatewayProber struct {
-	internalToken   string
-	privateHTTPPort int
-	pgPort          int
-	tlsServerName   string
-	rootCAs         *x509.CertPool
-	httpClient      *http.Client
+	internalToken      string
+	privateHTTPPort    int
+	pgPort             int
+	tlsServerName      string
+	rootCAs            *x509.CertPool
+	insecureSkipVerify bool
+	httpClient         *http.Client
 }
 
 // LoadCertPoolFromPEM reads a PEM CA bundle file into an *x509.CertPool.
@@ -131,6 +132,12 @@ func NewNetGatewayProber(internalToken string, privateHTTPPort, pgPort int, tlsS
 			Timeout: 10 * time.Second,
 		},
 	}
+}
+
+// SetInsecureSkipVerify configures whether VerifyPostgresTLS skips CA/hostname
+// verification (for self-signed or private-CA certs over Fly 6PN).
+func (p *NetGatewayProber) SetInsecureSkipVerify(skip bool) {
+	p.insecureSkipVerify = skip
 }
 
 func (p *NetGatewayProber) httpBase(m Machine) (string, error) {
@@ -303,14 +310,16 @@ func (p *NetGatewayProber) VerifyPostgresTLS(ctx context.Context, m Machine) err
 		ServerName:         p.tlsServerName,
 		RootCAs:            p.rootCAs,
 		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: false,
+		InsecureSkipVerify: p.insecureSkipVerify,
 	}
 	tlsConn := tls.Client(conn, tlsCfg)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		return fmt.Errorf("postgres TLS handshake/verification failed for %s (server_name=%s): %w", addr, p.tlsServerName, err)
 	}
-	if err := tlsConn.VerifyHostname(p.tlsServerName); err != nil {
-		return fmt.Errorf("postgres TLS hostname verification failed for %s: %w", p.tlsServerName, err)
+	if !p.insecureSkipVerify {
+		if err := tlsConn.VerifyHostname(p.tlsServerName); err != nil {
+			return fmt.Errorf("postgres TLS hostname verification failed for %s: %w", p.tlsServerName, err)
+		}
 	}
 	_ = tlsConn.Close()
 	return nil

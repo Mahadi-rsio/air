@@ -35,6 +35,7 @@ func main() {
 		cfg.GatewayTLSServerName,
 		rootCAs,
 	)
+	prober.SetInsecureSkipVerify(cfg.GatewayTLSInsecureSkipVerify)
 
 	ctrl := autoscaler.NewController(cfg, store, flyClient, prober)
 	socketHub := autoscaler.NewSocketMetricsHub(cfg.HighMemUtilPct)
@@ -73,14 +74,23 @@ func main() {
 		if err != nil {
 			log.Fatalf("[air-autoscaler-secondary] failed to initialize state store: %v", err)
 		}
+		secRootCAs := rootCAs
+		if secCfg.GatewayTLSCAPath != "" && secCfg.GatewayTLSCAPath != cfg.GatewayTLSCAPath {
+			loaded, err := autoscaler.LoadCertPoolFromPEM(secCfg.GatewayTLSCAPath)
+			if err != nil {
+				log.Fatalf("[air-autoscaler-secondary] failed to load gateway TLS CA %s: %v", secCfg.GatewayTLSCAPath, err)
+			}
+			secRootCAs = loaded
+		}
 		secFly := autoscaler.NewHTTPFlyClient(secCfg.FlyAPIBase, secCfg.AppName, secCfg.FlyAPIToken, secCfg.FlyAPITimeout)
 		secProber := autoscaler.NewNetGatewayProber(
 			secCfg.InternalToken,
 			secCfg.GatewayPrivateHTTPPort,
 			secCfg.GatewayPGPort,
 			secCfg.GatewayTLSServerName,
-			rootCAs,
+			secRootCAs,
 		)
+		secProber.SetInsecureSkipVerify(secCfg.GatewayTLSInsecureSkipVerify)
 		secCtrl := autoscaler.NewController(secCfg, secStore, secFly, secProber)
 		secReconcileCtx, cancelSecReconcile := context.WithTimeout(context.Background(), 20*time.Second)
 		if err := secCtrl.ReconcileOnStartup(secReconcileCtx, time.Now().UnixMilli()); err != nil {
