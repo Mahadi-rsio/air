@@ -584,6 +584,16 @@ func (cp *ControlPlane) backupStore() (*s3.Client, string) {
 	return cp.s3Client, cp.backupBucket
 }
 
+func (cp *ControlPlane) runFaultHook(stage string) error {
+	cp.provMu.Lock()
+	fn := cp.faultHook
+	cp.provMu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn(stage)
+}
+
 func (cp *ControlPlane) reloadDEKs(ctx context.Context) error {
 	if cp.kms == nil {
 		return nil
@@ -623,8 +633,8 @@ func (cp *ControlPlane) ProvisionDatabase(ctx context.Context, accountID, idempo
 		return nil, errors.New("idempotency_key is required")
 	}
 
-	cp.provMu.Lock()
-	defer cp.provMu.Unlock()
+	unlockTenant := cp.lockTenantLifecycle(tenantID)
+	defer unlockTenant()
 
 	pHash := payloadHash(accountID, tenantID)
 
@@ -670,11 +680,9 @@ func (cp *ControlPlane) ProvisionDatabase(ctx context.Context, accountID, idempo
 		return nil, err
 	}
 
-	if cp.faultHook != nil {
-		if fErr := cp.faultHook("after_requested"); fErr != nil {
-			cp.rollbackOp(ctx, opID, tenantID, fErr)
-			return nil, fErr
-		}
+	if fErr := cp.runFaultHook("after_requested"); fErr != nil {
+		cp.rollbackOp(ctx, opID, tenantID, fErr)
+		return nil, fErr
 	}
 
 	// 3. CLAIMED: initdb via Cell Agent.
@@ -687,11 +695,9 @@ func (cp *ControlPlane) ProvisionDatabase(ctx context.Context, accountID, idempo
 		cp.rollbackOp(ctx, opID, tenantID, err)
 		return nil, err
 	}
-	if cp.faultHook != nil {
-		if fErr := cp.faultHook("after_claimed"); fErr != nil {
-			cp.rollbackOp(ctx, opID, tenantID, fErr)
-			return nil, fErr
-		}
+	if fErr := cp.runFaultHook("after_claimed"); fErr != nil {
+		cp.rollbackOp(ctx, opID, tenantID, fErr)
+		return nil, fErr
 	}
 
 	// 4. ACTIVATING: generate password, wrap DEK, encrypt password, activate PG17.
@@ -756,11 +762,9 @@ func (cp *ControlPlane) ProvisionDatabase(ctx context.Context, accountID, idempo
 	if ps := cp.getPageserver(); ps != nil {
 		_, _ = ps.FlushTenant(ctx, tenantID)
 	}
-	if cp.faultHook != nil {
-		if fErr := cp.faultHook("after_activating"); fErr != nil {
-			cp.rollbackOp(ctx, opID, tenantID, fErr)
-			return nil, fErr
-		}
+	if fErr := cp.runFaultHook("after_activating"); fErr != nil {
+		cp.rollbackOp(ctx, opID, tenantID, fErr)
+		return nil, fErr
 	}
 
 	// 5. Commit ACTIVE cluster + idempotency record (without plaintext password in response_json!).

@@ -342,7 +342,7 @@ func (a *Agent) ActivateCluster(tenantID, appPassword string, epoch int64) (*Ten
 
 	// Provision least-privilege tenant role (<tenantID>) and tenant database via Unix socket as superuser postgres.
 	connStr := fmt.Sprintf("host=%s port=%d user=postgres dbname=postgres", sockDir, rt.Port)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	conn, err := pgx.Connect(ctx, connStr)
 	if err != nil {

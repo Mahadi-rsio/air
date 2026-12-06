@@ -314,7 +314,10 @@ func main() {
 		}
 	}()
 
-	httpClient := &http.Client{Timeout: 60 * time.Second}
+	httpClient := &http.Client{
+		Timeout:   120 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
 	dbIndex := 0
 	for wave := 1; wave <= *maxWaves && ctx.Err() == nil; wave++ {
 		fmt.Printf("\n=== WAVE %d: creating %d DBs (%d conns/DB) ===\n", wave, *waveSize, *connsPerDB)

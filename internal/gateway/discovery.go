@@ -321,7 +321,7 @@ func appendDBInfoJSON(b *strings.Builder, d *pb.DatabaseInfo) {
 }
 
 func (d *TenantDiscovery) CreateDatabase(tenantID, accountID, idemKey string) (int, string, bool) {
-	ctx, cancel := d.withCtx(context.Background(), 60*time.Second)
+	ctx, cancel := d.withCtx(context.Background(), 90*time.Second)
 	defer cancel()
 	resp, err := d.client.CreateDatabase(ctx, &pb.CreateDatabaseRequest{
 		TenantId:       tenantID,
