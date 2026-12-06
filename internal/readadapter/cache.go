@@ -201,11 +201,12 @@ type TieredCacheBackend struct {
 	syncMu    sync.Mutex
 	syncState map[string]*tenantSyncState
 
-	l1Mu     sync.Mutex
-	l1Bytes  int64
-	l1List   *list.List
-	l1Map    map[PageCacheKey]*list.Element
-	l1Latest map[BlockCacheKey]*list.Element
+	l1Mu      sync.Mutex
+	l1Bytes   int64
+	l1List    *list.List
+	l1Map     map[PageCacheKey]*list.Element
+	l1Latest  map[BlockCacheKey]*list.Element
+	l1ByBlock map[BlockCacheKey]map[PageCacheKey]struct{}
 
 	l2Mu     sync.Mutex
 	l2Bytes  int64
@@ -217,6 +218,9 @@ type TieredCacheBackend struct {
 	metaMap    map[relMetaKey]relMetaVal
 	metaLatest map[relMetaLatestKey]relMetaLatestVal
 
+	l1BytesAtomic       atomic.Int64
+	l2BytesAtomic       atomic.Int64
+	l2EntriesAtomic     atomic.Int64
 	l1Hits              atomic.Uint64
 	l1Misses            atomic.Uint64
 	l1Evictions         atomic.Uint64
@@ -301,6 +305,7 @@ func NewTieredCacheBackend(l3 StorageBackend, cfg CacheConfig) (*TieredCacheBack
 		l1List:          list.New(),
 		l1Map:      make(map[PageCacheKey]*list.Element),
 		l1Latest:   make(map[BlockCacheKey]*list.Element),
+		l1ByBlock:  make(map[BlockCacheKey]map[PageCacheKey]struct{}),
 		l2List:     list.New(),
 		l2Map:      make(map[PageCacheKey]*list.Element),
 		l2Latest:   make(map[BlockCacheKey]*list.Element),
@@ -981,6 +986,64 @@ func (c *TieredCacheBackend) InvalidateRelation(tenantID, generation string, spc
 
 // InvalidateBlock removes all L1 and L2 cached versions of a specific block below beforeLSN (or all if beforeLSN == 0).
 func (c *TieredCacheBackend) InvalidateBlock(tenantID, generation string, spcOID, dbOID, relNumber uint32, forkNum uint8, blockNum uint32, beforeLSN uint64) {
+	if generation != "" {
+		// Fast O(1) L1 invalidation via secondary block index.
+		bk := BlockCacheKey{
+			TenantID:   tenantID,
+			Generation: generation,
+			SpcOID:     spcOID,
+			DbOID:      dbOID,
+			RelNumber:  relNumber,
+			ForkNum:    forkNum,
+			BlockNum:   blockNum,
+		}
+		c.l1Mu.Lock()
+		if keys := c.l1ByBlock[bk]; len(keys) > 0 {
+			for k := range keys {
+				if beforeLSN == 0 || k.LSN < beforeLSN {
+					if elem, ok := c.l1Map[k]; ok {
+						c.l1List.Remove(elem)
+						delete(c.l1Map, k)
+						if c.l1Latest[bk] == elem {
+							delete(c.l1Latest, bk)
+						}
+						sz := int64(len(elem.Value.(*l1Entry).data))
+						c.l1Bytes -= sz
+						c.l1BytesAtomic.Add(-sz)
+					}
+					delete(keys, k)
+				}
+			}
+			if len(keys) == 0 {
+				delete(c.l1ByBlock, bk)
+			}
+		}
+		c.l1Mu.Unlock()
+
+		if c.l2Dir != "" {
+			c.l2Mu.Lock()
+			for k, elem := range c.l2Map {
+				if k.TenantID == tenantID && k.Generation == generation &&
+					k.SpcOID == spcOID && k.DbOID == dbOID &&
+					k.RelNumber == relNumber && k.ForkNum == forkNum &&
+					k.BlockNum == blockNum && (beforeLSN == 0 || k.LSN < beforeLSN) {
+					ent := elem.Value.(*l2Entry)
+					c.l2List.Remove(elem)
+					delete(c.l2Map, k)
+					if c.l2Latest[bk] == elem {
+						delete(c.l2Latest, bk)
+					}
+					c.l2Bytes -= ent.size
+					c.l2BytesAtomic.Add(-ent.size)
+					c.l2EntriesAtomic.Add(-1)
+					_ = os.Remove(ent.path)
+				}
+			}
+			c.l2Mu.Unlock()
+		}
+		return
+	}
+
 	c.invalidateWhere(func(k PageCacheKey) bool {
 		return k.TenantID == tenantID &&
 			(generation == "" || k.Generation == generation) &&
@@ -1003,7 +1066,15 @@ func (c *TieredCacheBackend) invalidateWhere(pred func(PageCacheKey) bool) {
 			if c.l1Latest[bk] == elem {
 				delete(c.l1Latest, bk)
 			}
-			c.l1Bytes -= int64(len(elem.Value.(*l1Entry).data))
+			if keys := c.l1ByBlock[bk]; keys != nil {
+				delete(keys, k)
+				if len(keys) == 0 {
+					delete(c.l1ByBlock, bk)
+				}
+			}
+			sz := int64(len(elem.Value.(*l1Entry).data))
+			c.l1Bytes -= sz
+			c.l1BytesAtomic.Add(-sz)
 		}
 	}
 	c.l1Mu.Unlock()
@@ -1020,6 +1091,8 @@ func (c *TieredCacheBackend) invalidateWhere(pred func(PageCacheKey) bool) {
 					delete(c.l2Latest, bk)
 				}
 				c.l2Bytes -= ent.size
+				c.l2BytesAtomic.Add(-ent.size)
+				c.l2EntriesAtomic.Add(-1)
 				_ = os.Remove(ent.path)
 			}
 		}
@@ -1056,33 +1129,20 @@ func (c *TieredCacheBackend) invalidateWhere(pred func(PageCacheKey) bool) {
 	c.metaMu.Unlock()
 }
 
-// Stats returns a point-in-time snapshot of L1/L2/L3 cache counters.
+// Stats returns a point-in-time snapshot of L1/L2/L3 cache counters without acquiring L1/L2 locks.
 func (c *TieredCacheBackend) Stats() CacheStats {
-	c.l1Mu.Lock()
-	l1B := c.l1Bytes
-	c.l1Mu.Unlock()
-
-	var l2B int64
-	var l2E int64
-	if c.l2Dir != "" {
-		c.l2Mu.Lock()
-		l2B = c.l2Bytes
-		l2E = int64(c.l2List.Len())
-		c.l2Mu.Unlock()
-	}
-
 	return CacheStats{
 		L1Hits:              c.l1Hits.Load(),
 		L1Misses:            c.l1Misses.Load(),
 		L1Evictions:         c.l1Evictions.Load(),
-		L1Bytes:             l1B,
+		L1Bytes:             c.l1BytesAtomic.Load(),
 		L2Hits:              c.l2Hits.Load(),
 		L2Misses:            c.l2Misses.Load(),
 		L2Evictions:         c.l2Evictions.Load(),
 		L2Corrupt:           c.l2Corrupt.Load(),
 		L2Bypasses:          c.l2Bypasses.Load(),
-		L2Bytes:             l2B,
-		L2Entries:           l2E,
+		L2Bytes:             c.l2BytesAtomic.Load(),
+		L2Entries:           c.l2EntriesAtomic.Load(),
 		L2DirectIOOps:       c.l2DirectIOOps.Load(),
 		L2DirectIOFallbacks: c.l2DirectIOFallbacks.Load(),
 		L3Fetches:           c.l3Fetches.Load(),
@@ -1104,8 +1164,6 @@ func (c *TieredCacheBackend) SyncLatencyHistogram() *prom.Histogram {
 
 func (c *TieredCacheBackend) getL1(k PageCacheKey, syncedLSN uint64) ([]byte, bool) {
 	c.l1Mu.Lock()
-	defer c.l1Mu.Unlock()
-
 	elem, ok := c.l1Map[k]
 	if !ok && syncedLSN > 0 && k.LSN <= syncedLSN {
 		if le, lok := c.l1Latest[k.blockKey()]; lok && le.Value.(*l1Entry).key.LSN <= k.LSN {
@@ -1114,10 +1172,14 @@ func (c *TieredCacheBackend) getL1(k PageCacheKey, syncedLSN uint64) ([]byte, bo
 		}
 	}
 	if !ok {
+		c.l1Mu.Unlock()
 		return nil, false
 	}
 	c.l1List.MoveToFront(elem)
+	// l1Entry.data is immutable once inserted; copy outside l1Mu to minimize lock hold time.
 	src := elem.Value.(*l1Entry).data
+	c.l1Mu.Unlock()
+
 	cp := make([]byte, len(src))
 	copy(cp, src)
 	return cp, true
@@ -1125,8 +1187,6 @@ func (c *TieredCacheBackend) getL1(k PageCacheKey, syncedLSN uint64) ([]byte, bo
 
 func (c *TieredCacheBackend) getL1Into(k PageCacheKey, dst []byte, syncedLSN uint64) bool {
 	c.l1Mu.Lock()
-	defer c.l1Mu.Unlock()
-
 	elem, ok := c.l1Map[k]
 	if !ok && syncedLSN > 0 && k.LSN <= syncedLSN {
 		if le, lok := c.l1Latest[k.blockKey()]; lok && le.Value.(*l1Entry).key.LSN <= k.LSN {
@@ -1135,10 +1195,13 @@ func (c *TieredCacheBackend) getL1Into(k PageCacheKey, dst []byte, syncedLSN uin
 		}
 	}
 	if !ok {
+		c.l1Mu.Unlock()
 		return false
 	}
 	c.l1List.MoveToFront(elem)
 	src := elem.Value.(*l1Entry).data
+	c.l1Mu.Unlock()
+
 	copy(dst, src)
 	return true
 }
@@ -1171,15 +1234,28 @@ func (c *TieredCacheBackend) putL1(k PageCacheKey, pg []byte) {
 		if c.l1Latest[ebk] == back {
 			delete(c.l1Latest, ebk)
 		}
-		c.l1Bytes -= int64(len(ent.data))
+		if keys := c.l1ByBlock[ebk]; keys != nil {
+			delete(keys, ent.key)
+			if len(keys) == 0 {
+				delete(c.l1ByBlock, ebk)
+			}
+		}
+		sz := int64(len(ent.data))
+		c.l1Bytes -= sz
+		c.l1BytesAtomic.Add(-sz)
 		c.l1Evictions.Add(1)
 	}
 	elem := c.l1List.PushFront(&l1Entry{key: k, data: cp})
 	c.l1Map[k] = elem
+	if c.l1ByBlock[bk] == nil {
+		c.l1ByBlock[bk] = make(map[PageCacheKey]struct{}, 1)
+	}
+	c.l1ByBlock[bk][k] = struct{}{}
 	if cur, lok := c.l1Latest[bk]; !lok || cur.Value.(*l1Entry).key.LSN <= k.LSN {
 		c.l1Latest[bk] = elem
 	}
 	c.l1Bytes += int64(len(cp))
+	c.l1BytesAtomic.Add(int64(len(cp)))
 }
 
 func (c *TieredCacheBackend) l2PathFor(k PageCacheKey) string {
@@ -1381,6 +1457,8 @@ func (c *TieredCacheBackend) registerL2Entry(k PageCacheKey, path string, fileSi
 			delete(c.l2Latest, ebk)
 		}
 		c.l2Bytes -= ent.size
+		c.l2BytesAtomic.Add(-ent.size)
+		c.l2EntriesAtomic.Add(-1)
 		_ = os.Remove(ent.path)
 		c.l2Evictions.Add(1)
 		evictCount++
@@ -1394,6 +1472,8 @@ func (c *TieredCacheBackend) registerL2Entry(k PageCacheKey, path string, fileSi
 		c.l2Latest[bk] = elem
 	}
 	c.l2Bytes += fileSize
+	c.l2BytesAtomic.Add(fileSize)
+	c.l2EntriesAtomic.Add(1)
 }
 
 func (c *TieredCacheBackend) evictCorruptL2(k PageCacheKey, path string, countCorrupt bool) {
@@ -1410,6 +1490,8 @@ func (c *TieredCacheBackend) evictCorruptL2(k PageCacheKey, path string, countCo
 			delete(c.l2Latest, bk)
 		}
 		c.l2Bytes -= ent.size
+		c.l2BytesAtomic.Add(-ent.size)
+		c.l2EntriesAtomic.Add(-1)
 	}
 	c.l2Mu.Unlock()
 	_ = os.Remove(path)

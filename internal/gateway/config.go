@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -510,6 +511,31 @@ func (c Config) Validate() error {
 	return nil
 }
 
+type backendTLSCacheKey struct {
+	caPath     string
+	certPath   string
+	keyPath    string
+	caMtime    int64
+	certMtime  int64
+	keyMtime   int64
+}
+
+var (
+	backendTLSCacheMu sync.RWMutex
+	backendTLSCache   = make(map[backendTLSCacheKey]*tls.Config)
+)
+
+func fileMtimeNano(path string) int64 {
+	if path == "" {
+		return 0
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return -1
+	}
+	return info.ModTime().UnixNano()
+}
+
 // BackendTLSConfig constructs a *tls.Config for gateway-to-PG17 connections when
 // BackendTLSCA or BackendTLSCert/BackendTLSKey are configured. Returns (nil, nil) if unconfigured.
 func (c Config) BackendTLSConfig() (*tls.Config, error) {
@@ -519,6 +545,23 @@ func (c Config) BackendTLSConfig() (*tls.Config, error) {
 	if (c.BackendTLSCert == "") != (c.BackendTLSKey == "") {
 		return nil, fmt.Errorf("AIR_BACKEND_TLS_CERT and AIR_BACKEND_TLS_KEY must be set together")
 	}
+	cacheKey := backendTLSCacheKey{
+		caPath:    c.BackendTLSCA,
+		certPath:  c.BackendTLSCert,
+		keyPath:   c.BackendTLSKey,
+		caMtime:   fileMtimeNano(c.BackendTLSCA),
+		certMtime: fileMtimeNano(c.BackendTLSCert),
+		keyMtime:  fileMtimeNano(c.BackendTLSKey),
+	}
+	if cacheKey.caMtime >= 0 && cacheKey.certMtime >= 0 && cacheKey.keyMtime >= 0 {
+		backendTLSCacheMu.RLock()
+		cached := backendTLSCache[cacheKey]
+		backendTLSCacheMu.RUnlock()
+		if cached != nil {
+			return cached.Clone(), nil
+		}
+	}
+
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS12,
 	}
@@ -540,5 +583,13 @@ func (c Config) BackendTLSConfig() (*tls.Config, error) {
 		}
 		tlsCfg.Certificates = []tls.Certificate{cert}
 	}
-	return tlsCfg, nil
+	if cacheKey.caMtime >= 0 && cacheKey.certMtime >= 0 && cacheKey.keyMtime >= 0 {
+		backendTLSCacheMu.Lock()
+		if len(backendTLSCache) >= 32 {
+			clear(backendTLSCache)
+		}
+		backendTLSCache[cacheKey] = tlsCfg
+		backendTLSCacheMu.Unlock()
+	}
+	return tlsCfg.Clone(), nil
 }

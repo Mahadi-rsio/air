@@ -816,6 +816,8 @@ func classifySingleWriteClass(toks []sqlToken) WriteRequestClass {
 	}
 	head := toks[0].upper
 	switch head {
+	case "SHOW":
+		return WriteClassReadOnly
 	case "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE", "ABORT":
 		return WriteClassExplicitTx
 	case "PREPARE":

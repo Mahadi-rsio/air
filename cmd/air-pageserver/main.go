@@ -91,7 +91,7 @@ func loadConfig(args []string) Config {
 		R2AccessKeyID:     envOr("AIR_R2_ACCESS_KEY_ID", ""),
 		R2SecretAccessKey: envOr("AIR_R2_SECRET_ACCESS_KEY", ""),
 		R2Region:          envOr("AIR_R2_REGION", "auto"),
-		Debug:             envBoolOr("AIR_PAGESERVER_DEBUG", true),
+		Debug:             envBoolOr("AIR_PAGESERVER_DEBUG", false),
 	}
 
 	fs := flag.NewFlagSet("air-pageserver", flag.ContinueOnError)

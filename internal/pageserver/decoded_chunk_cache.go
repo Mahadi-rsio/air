@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+const decodedChunkCacheShards = 16
+
 // DecodedChunkKey uniquely identifies a decoded V2 chunk scoped to tenant, generation, layer, chunk index, and DEK epoch.
 type DecodedChunkKey struct {
 	TenantID   string
@@ -48,25 +50,32 @@ type inflightChunkDecode struct {
 	err  error
 }
 
-// DecodedChunkCache is a bounded LRU cache of decompressed, decrypted V2 chunks
+type decodedChunkShard struct {
+	mu       sync.Mutex
+	maxBytes int64
+	curBytes int64
+	lru      *list.List
+	entries  map[DecodedChunkKey]*list.Element
+	inflight map[DecodedChunkKey]*inflightChunkDecode
+}
+
+// DecodedChunkCache is a sharded bounded LRU cache of decompressed, decrypted V2 chunks
 // with per-key single-flight decoding and tenant+epoch isolation.
 type DecodedChunkCache struct {
-	mu            sync.Mutex
+	shards        [decodedChunkCacheShards]decodedChunkShard
 	maxBytes      int64
 	maxEntryBytes int64
-	curBytes      int64
-	lru           *list.List
-	entries       map[DecodedChunkKey]*list.Element
-	inflight      map[DecodedChunkKey]*inflightChunkDecode
 
 	hits              atomic.Int64
 	misses            atomic.Int64
 	evictions         atomic.Int64
 	decodeTimeNs      atomic.Int64
 	singleflightWaits atomic.Int64
+	curBytes          atomic.Int64
+	curEntries        atomic.Int64
 }
 
-// NewDecodedChunkCache creates a DecodedChunkCache with the given byte budget.
+// NewDecodedChunkCache creates a sharded DecodedChunkCache with the given byte budget.
 func NewDecodedChunkCache(cfg DecodedChunkCacheConfig) *DecodedChunkCache {
 	if cfg.MaxBytes <= 0 {
 		cfg.MaxBytes = 64 * 1024 * 1024
@@ -77,13 +86,71 @@ func NewDecodedChunkCache(cfg DecodedChunkCacheConfig) *DecodedChunkCache {
 			cfg.MaxEntryBytes = cfg.MaxBytes
 		}
 	}
-	return &DecodedChunkCache{
+	c := &DecodedChunkCache{
 		maxBytes:      cfg.MaxBytes,
 		maxEntryBytes: cfg.MaxEntryBytes,
-		lru:           list.New(),
-		entries:       make(map[DecodedChunkKey]*list.Element),
-		inflight:      make(map[DecodedChunkKey]*inflightChunkDecode),
 	}
+	perShardMax := cfg.MaxBytes / decodedChunkCacheShards
+	if perShardMax < cfg.MaxEntryBytes {
+		perShardMax = cfg.MaxEntryBytes
+	}
+	if perShardMax < 1 {
+		perShardMax = 1
+	}
+	for i := range c.shards {
+		c.shards[i] = decodedChunkShard{
+			maxBytes: perShardMax,
+			lru:      list.New(),
+			entries:  make(map[DecodedChunkKey]*list.Element),
+			inflight: make(map[DecodedChunkKey]*inflightChunkDecode),
+		}
+	}
+	return c
+}
+
+func hashDecodedChunkKey(k DecodedChunkKey) uint32 {
+	var h uint32 = 2166136261
+	for i := 0; i < len(k.TenantID); i++ {
+		h ^= uint32(k.TenantID[i])
+		h *= 16777619
+	}
+	for i := 0; i < len(k.LayerID); i++ {
+		h ^= uint32(k.LayerID[i])
+		h *= 16777619
+	}
+	h ^= k.ChunkIdx
+	h *= 16777619
+	return h
+}
+
+func (c *DecodedChunkCache) shardFor(key DecodedChunkKey) *decodedChunkShard {
+	return &c.shards[hashDecodedChunkKey(key)&(decodedChunkCacheShards-1)]
+}
+
+// Get returns a cached decoded chunk without invoking a decode function on miss.
+func (c *DecodedChunkCache) Get(key DecodedChunkKey) ([]byte, bool) {
+	sh := c.shardFor(key)
+	sh.mu.Lock()
+	if elem, ok := sh.entries[key]; ok {
+		sh.lru.MoveToFront(elem)
+		data := elem.Value.(*decodedChunkEntry).data
+		sh.mu.Unlock()
+		c.hits.Add(1)
+		return data, true
+	}
+	sh.mu.Unlock()
+	return nil, false
+}
+
+// Put inserts a decoded chunk into the cache if it fits within MaxEntryBytes.
+func (c *DecodedChunkCache) Put(key DecodedChunkKey, data []byte) {
+	if len(data) == 0 || int64(len(data)) > c.maxEntryBytes {
+		return
+	}
+	sh := c.shardFor(key)
+	sh.mu.Lock()
+	c.insertShardLocked(sh, key, data)
+	sh.mu.Unlock()
 }
 
 // GetOrDecode returns a cached decoded chunk or coalesces concurrent misses via single-flight.
@@ -93,17 +160,18 @@ func (c *DecodedChunkCache) GetOrDecode(ctx context.Context, key DecodedChunkKey
 		return nil, err
 	}
 
-	c.mu.Lock()
-	if elem, ok := c.entries[key]; ok {
-		c.lru.MoveToFront(elem)
+	sh := c.shardFor(key)
+	sh.mu.Lock()
+	if elem, ok := sh.entries[key]; ok {
+		sh.lru.MoveToFront(elem)
 		data := elem.Value.(*decodedChunkEntry).data
-		c.mu.Unlock()
+		sh.mu.Unlock()
 		c.hits.Add(1)
 		return data, nil
 	}
 
-	if inf, ok := c.inflight[key]; ok {
-		c.mu.Unlock()
+	if inf, ok := sh.inflight[key]; ok {
+		sh.mu.Unlock()
 		c.singleflightWaits.Add(1)
 		select {
 		case <-inf.done:
@@ -117,24 +185,24 @@ func (c *DecodedChunkCache) GetOrDecode(ctx context.Context, key DecodedChunkKey
 	}
 
 	inf := &inflightChunkDecode{done: make(chan struct{})}
-	c.inflight[key] = inf
-	c.mu.Unlock()
+	sh.inflight[key] = inf
+	sh.mu.Unlock()
 
 	c.misses.Add(1)
 	t0 := time.Now()
 	data, err := decodeFn()
 	c.decodeTimeNs.Add(time.Since(t0).Nanoseconds())
 
-	c.mu.Lock()
-	delete(c.inflight, key)
+	sh.mu.Lock()
+	delete(sh.inflight, key)
 	inf.data = data
 	inf.err = err
 	close(inf.done)
 
 	if err == nil && len(data) > 0 && int64(len(data)) <= c.maxEntryBytes {
-		c.insertLocked(key, data)
+		c.insertShardLocked(sh, key, data)
 	}
-	c.mu.Unlock()
+	sh.mu.Unlock()
 
 	if err != nil {
 		return nil, err
@@ -142,41 +210,50 @@ func (c *DecodedChunkCache) GetOrDecode(ctx context.Context, key DecodedChunkKey
 	return data, nil
 }
 
-func (c *DecodedChunkCache) insertLocked(key DecodedChunkKey, data []byte) {
+func (c *DecodedChunkCache) insertShardLocked(sh *decodedChunkShard, key DecodedChunkKey, data []byte) {
 	sz := int64(len(data))
-	if elem, ok := c.entries[key]; ok {
+	if elem, ok := sh.entries[key]; ok {
 		old := elem.Value.(*decodedChunkEntry)
-		c.curBytes -= old.size
-		c.lru.Remove(elem)
-		delete(c.entries, key)
+		sh.curBytes -= old.size
+		c.curBytes.Add(-old.size)
+		c.curEntries.Add(-1)
+		sh.lru.Remove(elem)
+		delete(sh.entries, key)
 	}
 	entry := &decodedChunkEntry{key: key, data: data, size: sz}
-	elem := c.lru.PushFront(entry)
-	c.entries[key] = elem
-	c.curBytes += sz
+	elem := sh.lru.PushFront(entry)
+	sh.entries[key] = elem
+	sh.curBytes += sz
+	c.curBytes.Add(sz)
+	c.curEntries.Add(1)
 
-	for c.curBytes > c.maxBytes && c.lru.Len() > 0 {
-		oldest := c.lru.Back()
+	for (sh.curBytes > sh.maxBytes || c.curBytes.Load() > c.maxBytes) && sh.lru.Len() > 0 {
+		oldest := sh.lru.Back()
 		if oldest == nil {
 			break
 		}
-		c.lru.Remove(oldest)
+		sh.lru.Remove(oldest)
 		oldEntry := oldest.Value.(*decodedChunkEntry)
-		delete(c.entries, oldEntry.key)
-		c.curBytes -= oldEntry.size
+		delete(sh.entries, oldEntry.key)
+		sh.curBytes -= oldEntry.size
+		c.curBytes.Add(-oldEntry.size)
+		c.curEntries.Add(-1)
 		c.evictions.Add(1)
 	}
 }
 
 // Evict removes a specific decoded chunk (e.g. if structural corruption is detected).
 func (c *DecodedChunkCache) Evict(key DecodedChunkKey) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if elem, ok := c.entries[key]; ok {
+	sh := c.shardFor(key)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if elem, ok := sh.entries[key]; ok {
 		old := elem.Value.(*decodedChunkEntry)
-		c.curBytes -= old.size
-		c.lru.Remove(elem)
-		delete(c.entries, key)
+		sh.curBytes -= old.size
+		c.curBytes.Add(-old.size)
+		c.curEntries.Add(-1)
+		sh.lru.Remove(elem)
+		delete(sh.entries, key)
 		c.evictions.Add(1)
 	}
 }
@@ -184,16 +261,21 @@ func (c *DecodedChunkCache) Evict(key DecodedChunkKey) {
 // InvalidateTenant removes all cached decoded chunks belonging to tenantID.
 // Existing references held by in-flight readers remain immutable until GC without racing.
 func (c *DecodedChunkCache) InvalidateTenant(tenantID string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for k, elem := range c.entries {
-		if k.TenantID == tenantID {
-			entry := elem.Value.(*decodedChunkEntry)
-			c.curBytes -= entry.size
-			c.lru.Remove(elem)
-			delete(c.entries, k)
-			c.evictions.Add(1)
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.Lock()
+		for k, elem := range sh.entries {
+			if k.TenantID == tenantID {
+				entry := elem.Value.(*decodedChunkEntry)
+				sh.curBytes -= entry.size
+				c.curBytes.Add(-entry.size)
+				c.curEntries.Add(-1)
+				sh.lru.Remove(elem)
+				delete(sh.entries, k)
+				c.evictions.Add(1)
+			}
 		}
+		sh.mu.Unlock()
 	}
 }
 
@@ -204,53 +286,59 @@ func (c *DecodedChunkCache) InvalidateTenantGeneration(tenantID, generation stri
 		c.InvalidateTenant(tenantID)
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for k, elem := range c.entries {
-		if k.TenantID == tenantID && k.Generation == generation {
-			entry := elem.Value.(*decodedChunkEntry)
-			c.curBytes -= entry.size
-			c.lru.Remove(elem)
-			delete(c.entries, k)
-			c.evictions.Add(1)
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.Lock()
+		for k, elem := range sh.entries {
+			if k.TenantID == tenantID && k.Generation == generation {
+				entry := elem.Value.(*decodedChunkEntry)
+				sh.curBytes -= entry.size
+				c.curBytes.Add(-entry.size)
+				c.curEntries.Add(-1)
+				sh.lru.Remove(elem)
+				delete(sh.entries, k)
+				c.evictions.Add(1)
+			}
 		}
+		sh.mu.Unlock()
 	}
 }
 
-// TrimToBytes evicts oldest LRU decoded chunks until curBytes <= targetBytes.
+// TrimToBytes evicts oldest LRU decoded chunks until total cached bytes <= targetBytes.
 func (c *DecodedChunkCache) TrimToBytes(targetBytes int64) {
 	if targetBytes < 0 {
 		targetBytes = 0
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for c.curBytes > targetBytes && c.lru.Len() > 0 {
-		oldest := c.lru.Back()
-		if oldest == nil {
-			break
+	perShardTarget := targetBytes / decodedChunkCacheShards
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.Lock()
+		for sh.curBytes > perShardTarget && sh.lru.Len() > 0 {
+			oldest := sh.lru.Back()
+			if oldest == nil {
+				break
+			}
+			sh.lru.Remove(oldest)
+			oldEntry := oldest.Value.(*decodedChunkEntry)
+			delete(sh.entries, oldEntry.key)
+			sh.curBytes -= oldEntry.size
+			c.curBytes.Add(-oldEntry.size)
+			c.curEntries.Add(-1)
+			c.evictions.Add(1)
 		}
-		c.lru.Remove(oldest)
-		oldEntry := oldest.Value.(*decodedChunkEntry)
-		delete(c.entries, oldEntry.key)
-		c.curBytes -= oldEntry.size
-		c.evictions.Add(1)
+		sh.mu.Unlock()
 	}
 }
 
 // Stats returns a snapshot of cache usage and hit/miss metrics.
 func (c *DecodedChunkCache) Stats() DecodedChunkCacheStats {
-	c.mu.Lock()
-	curBytes := c.curBytes
-	entries := len(c.entries)
-	c.mu.Unlock()
 	return DecodedChunkCacheStats{
 		Hits:              c.hits.Load(),
 		Misses:            c.misses.Load(),
 		Evictions:         c.evictions.Load(),
-		Bytes:             curBytes,
-		Entries:           entries,
+		Bytes:             c.curBytes.Load(),
+		Entries:           int(c.curEntries.Load()),
 		DecodeTimeNs:      c.decodeTimeNs.Load(),
 		SingleflightWaits: c.singleflightWaits.Load(),
 	}
 }
-

@@ -122,20 +122,34 @@ type slruCacheKey struct {
 	pageNum    uint32
 }
 
+type finalizedXidKey struct {
+	tenantID   string
+	generation string
+	xid        uint32
+}
+
+type finalizedXidVal struct {
+	status      XactStatus
+	observedLSN uint64
+}
+
 // CLOGResolver resolves authoritative transaction commit statuses from pg_xact
 // and pg_subtrans SLRU pages fetched from StorageBackend at the pinned snapshot LSN.
 type CLOGResolver struct {
 	backend StorageBackend
 
-	mu    sync.RWMutex
-	cache map[slruCacheKey][]byte
+	mu         sync.RWMutex
+	cache      map[slruCacheKey][]byte
+	finalMu    sync.RWMutex
+	finalCache map[finalizedXidKey]finalizedXidVal
 }
 
 // NewCLOGResolver creates a CLOGResolver backed by backend.
 func NewCLOGResolver(backend StorageBackend) *CLOGResolver {
 	return &CLOGResolver{
-		backend: backend,
-		cache:   make(map[slruCacheKey][]byte),
+		backend:    backend,
+		cache:      make(map[slruCacheKey][]byte),
+		finalCache: make(map[finalizedXidKey]finalizedXidVal),
 	}
 }
 
@@ -192,6 +206,19 @@ func (r *CLOGResolver) XidStatus(ctx context.Context, tenantID string, lsn uint6
 
 // XidStatusWithGen resolves xid status scoped to a specific tenant generation.
 func (r *CLOGResolver) XidStatusWithGen(ctx context.Context, tenantID, generation string, lsn uint64, xid uint32) (XactStatus, error) {
+	if generation == "" && r.backend != nil {
+		generation = r.backend.GetTenantGeneration(tenantID)
+	}
+	fk := finalizedXidKey{tenantID: tenantID, generation: generation, xid: xid}
+	if lsn > 0 {
+		r.finalMu.RLock()
+		fv, ok := r.finalCache[fk]
+		r.finalMu.RUnlock()
+		if ok && lsn >= fv.observedLSN {
+			return fv.status, nil
+		}
+	}
+
 	cur := xid
 	for depth := 0; depth < maxSubtransDepth; depth++ {
 		if cur == InvalidTransactionID {
@@ -214,6 +241,14 @@ func (r *CLOGResolver) XidStatusWithGen(ctx context.Context, tenantID, generatio
 			return XactStatusInProgress, err
 		}
 		if st != XactStatusSubCommitted {
+			if (st == XactStatusCommitted || st == XactStatusAborted) && lsn > 0 {
+				r.finalMu.Lock()
+				if len(r.finalCache) >= 65536 {
+					clear(r.finalCache)
+				}
+				r.finalCache[fk] = finalizedXidVal{status: st, observedLSN: lsn}
+				r.finalMu.Unlock()
+			}
 			return st, nil
 		}
 

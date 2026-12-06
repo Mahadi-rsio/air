@@ -219,7 +219,15 @@ func NewControlPlaneWithConfig(ctx context.Context, cfg ControlPlaneConfig) (*Co
 			lastErr = ctx.Err()
 			break
 		}
-		pool, lastErr = pgxpool.New(ctx, dsn)
+		poolCfg, parseErr := pgxpool.ParseConfig(dsn)
+		if parseErr != nil {
+			lastErr = parseErr
+		} else {
+			if poolCfg.MaxConns < 16 {
+				poolCfg.MaxConns = 16
+			}
+			pool, lastErr = pgxpool.NewWithConfig(ctx, poolCfg)
+		}
 		if lastErr == nil {
 			if pingErr := pool.Ping(ctx); pingErr == nil {
 				break
@@ -1087,6 +1095,24 @@ func (cp *ControlPlane) TouchTenantActivity(tenantID string) {
 		cp.lastActivity = make(map[string]time.Time)
 	}
 	cp.lastActivity[tenantID] = time.Now()
+	cp.activityMu.Unlock()
+}
+
+// TouchTenantActivityBatch updates last activity timestamps for multiple tenants under a single lock.
+func (cp *ControlPlane) TouchTenantActivityBatch(tenantIDs []string) {
+	if len(tenantIDs) == 0 {
+		return
+	}
+	now := time.Now()
+	cp.activityMu.Lock()
+	if cp.lastActivity == nil {
+		cp.lastActivity = make(map[string]time.Time, len(tenantIDs))
+	}
+	for _, id := range tenantIDs {
+		if id != "" {
+			cp.lastActivity[id] = now
+		}
+	}
 	cp.activityMu.Unlock()
 }
 

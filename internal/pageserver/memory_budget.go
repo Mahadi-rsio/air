@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"os"
-	"runtime"
 	"runtime/debug"
+	"runtime/metrics"
 	"sort"
 	"strconv"
 	"strings"
@@ -175,7 +175,7 @@ func ResolveMemoryBudgetConfig(cfg MemoryBudgetConfig) MemoryBudgetConfig {
 		cfg.IdleFlushAge = 750 * time.Millisecond
 	}
 	if cfg.MonitorInterval <= 0 {
-		cfg.MonitorInterval = 200 * time.Millisecond
+		cfg.MonitorInterval = 500 * time.Millisecond
 	}
 	return cfg
 }
@@ -446,17 +446,37 @@ func (b *MemoryBudget) runMaintenanceStep() {
 	b.globalInMem.Store(totalInMem)
 	b.dirtyTenants.Store(int64(len(candidates)))
 
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	unreleasedIdle := int64(ms.HeapIdle) - int64(ms.HeapReleased)
-	liveAndIdleAnon := int64(ms.HeapInuse) + unreleasedIdle + int64(ms.StackInuse) + int64(ms.GCSys)
+	// Read heap/memory stats via runtime/metrics (non-STW, unlike runtime.ReadMemStats).
+	var mSamples = [6]metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/unused:bytes"},
+		{Name: "/memory/classes/heap/free:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
+		{Name: "/memory/classes/os-stacks:bytes"},
+		{Name: "/memory/classes/metadata/other:bytes"},
+	}
+	metrics.Read(mSamples[:])
+	sampleUint64 := func(s metrics.Sample) int64 {
+		if s.Value.Kind() == metrics.KindUint64 {
+			return int64(s.Value.Uint64())
+		}
+		return 0
+	}
+	heapAlloc := sampleUint64(mSamples[0])
+	heapInuse := heapAlloc + sampleUint64(mSamples[1])
+	unreleasedIdle := sampleUint64(mSamples[2])
+	stackInuse := sampleUint64(mSamples[4])
+	gcSys := sampleUint64(mSamples[5])
+	liveAndIdleAnon := heapInuse + unreleasedIdle + stackInuse + gcSys
 	cgroupCur := readCgroupMemoryCurrentBytes()
 
 	// Check memory pressure against GoMemoryLimitBytes, process anon, and container cgroup memory.
 	highPressure := totalInMem >= b.cfg.GlobalSoftInMemBytes ||
-		int64(ms.HeapAlloc) >= (b.cfg.GoMemoryLimitBytes*75)/100 ||
+		heapAlloc >= (b.cfg.GoMemoryLimitBytes*75)/100 ||
 		liveAndIdleAnon >= (b.cfg.MemoryLimitBytes*65)/100 ||
 		(cgroupCur > 0 && cgroupCur >= (b.cfg.MemoryLimitBytes*78)/100)
+	extremePressure := (cgroupCur > 0 && cgroupCur >= (b.cfg.MemoryLimitBytes*88)/100) ||
+		heapAlloc >= (b.cfg.GoMemoryLimitBytes*92)/100
 
 	soft, _ := b.effectiveTenantLimits()
 	sort.Slice(candidates, func(i, j int) bool {
@@ -474,13 +494,14 @@ func (b *MemoryBudget) runMaintenanceStep() {
 		}
 	}
 
-	// Background L0 compaction when a clean timeline has >= 8 L0 layers and memory headroom is ample.
+	// Background L0 compaction when a timeline has >= 8 L0 layers and memory headroom is ample.
+	// Allow compaction even when InMemBytes > 0 so active tenants under steady writes do not starve.
 	canCompact := !highPressure &&
-		liveAndIdleAnon < (b.cfg.MemoryLimitBytes*50)/100 &&
-		(cgroupCur == 0 || cgroupCur < (b.cfg.MemoryLimitBytes*70)/100)
+		liveAndIdleAnon < (b.cfg.MemoryLimitBytes*65)/100 &&
+		(cgroupCur == 0 || cgroupCur < (b.cfg.MemoryLimitBytes*75)/100)
 	if canCompact {
 		for _, tl := range timelines {
-			if tl.InMemBytes() == 0 && tl.L0LayerCount() >= 8 {
+			if tl.L0LayerCount() >= 8 {
 				if b.tryAcquireCompactSlot() {
 					b.wg.Add(1)
 					go func(target *Timeline) {
@@ -496,28 +517,31 @@ func (b *MemoryBudget) runMaintenanceStep() {
 		}
 	}
 
-	// Under high memory pressure or excessive unreleased HeapIdle (> 25% of machine profile),
-	// trim caches and scavenge OS memory without triggering STW full-GC loops during normal bursts.
-	idleThreshold := b.cfg.MemoryLimitBytes / 4
-	if idleThreshold < 32*1024*1024 {
-		idleThreshold = 32 * 1024 * 1024
+	// Under high memory pressure, trim caches gently (to 75% instead of 25%).
+	// Reserve STW debug.FreeOSMemory() strictly for extreme cgroup/heap pressure so normal bursts
+	// do not incur periodic Stop-The-World GC stalls.
+	scavengeCooldown := 5 * time.Second
+	if extremePressure {
+		scavengeCooldown = 2 * time.Second
 	}
-	scavengeCooldown := 2 * time.Second
-	if !highPressure {
-		scavengeCooldown = 5 * time.Second
-	}
-	if highPressure || unreleasedIdle > idleThreshold {
+	if highPressure {
 		last := b.lastScavenge.Load()
 		if now.UnixNano()-last > int64(scavengeCooldown) && b.lastScavenge.CompareAndSwap(last, now.UnixNano()) {
-			if highPressure && b.ps.store != nil {
+			if b.ps.store != nil {
+				targetRatioNum := int64(3) // 75% under normal highPressure
+				if extremePressure {
+					targetRatioNum = 2 // 50% under extreme pressure
+				}
 				if dc := b.ps.store.DecodedChunkCache(); dc != nil {
-					dc.TrimToBytes(b.cfg.DecodedChunkCacheBytes / 4)
+					dc.TrimToBytes((b.cfg.DecodedChunkCacheBytes * targetRatioNum) / 4)
 				}
 				if ic := b.ps.store.idxCache; ic != nil {
-					ic.trimToBytes(b.cfg.IndexCacheBytes / 4)
+					ic.trimToBytes((b.cfg.IndexCacheBytes * targetRatioNum) / 4)
 				}
 			}
-			debug.FreeOSMemory()
+			if extremePressure {
+				debug.FreeOSMemory()
+			}
 		}
 	}
 }

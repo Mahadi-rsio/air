@@ -8,6 +8,7 @@ import (
 	"github.com/Mahadi-rsio/air/internal/meshtransport"
 	"github.com/Mahadi-rsio/air/internal/pb"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 )
 
@@ -28,7 +29,11 @@ func NewReadEngineGRPCClient(addr string, internalToken ...string) (*ReadEngineG
 	if err != nil {
 		return nil, err
 	}
-	conn, err := grpc.NewClient(addr, dialOption)
+	conn, err := grpc.NewClient(addr, dialOption, grpc.WithKeepaliveParams(keepalive.ClientParameters{
+		Time:                10 * time.Second,
+		Timeout:             3 * time.Second,
+		PermitWithoutStream: true,
+	}))
 	if err != nil {
 		return nil, fmt.Errorf("dial read-engine gRPC %s: %w", addr, err)
 	}

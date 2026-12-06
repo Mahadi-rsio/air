@@ -180,9 +180,7 @@ func (s *grpcServer) BatchTouchActivity(_ context.Context, req *pb.BatchTouchAct
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
 	}
-	for _, id := range ids {
-		s.cp.TouchTenantActivity(id)
-	}
+	s.cp.TouchTenantActivityBatch(ids)
 	return &pb.Empty{}, nil
 }
 

@@ -304,7 +304,7 @@ func NewSQLiteReadServer(cfg SQLiteServerConfig) (*SQLiteReadServer, error) {
 		cfg.MaxConcurrentQueriesPerTenant = 16
 	}
 	if cfg.ReadersPerTenant <= 0 {
-		cfg.ReadersPerTenant = 4
+		cfg.ReadersPerTenant = 8
 	}
 	if cfg.ReadersPerTenant > cfg.MaxConcurrentQueriesPerTenant {
 		cfg.ReadersPerTenant = cfg.MaxConcurrentQueriesPerTenant
@@ -2658,8 +2658,10 @@ func (sess *sqliteClientSession) execSingleStatementCtx(ctx context.Context, stm
 	}
 
 	sqliteSQL, _, planHit := sess.srv.translateCachedForSession(sess, ts, s, nil)
-	if _, _, strictErr := translatePGToSQLiteStrict(s); strictErr != nil {
-		return strictErr
+	if !planHit {
+		if _, _, strictErr := translatePGToSQLiteStrict(s); strictErr != nil {
+			return strictErr
+		}
 	}
 	debugf("sql", "simple tenant=%s plan_cache_hit=%v",
 		sess.tenantID, planHit)

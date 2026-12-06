@@ -567,7 +567,10 @@ type MeteringLogger struct {
 
 	mu            sync.Mutex
 	file          *os.File
+	bw            *bufio.Writer
 	currentSize   int64
+	spoolBytes    int64
+	spoolSynced   bool
 	rotateSeq     atomic.Uint64
 	writable      bool
 	spoolFull     atomic.Bool
@@ -774,6 +777,10 @@ func (m *MeteringLogger) Stop() {
 	}
 
 	m.mu.Lock()
+	if m.bw != nil {
+		_ = m.bw.Flush()
+		m.bw = nil
+	}
 	if m.file != nil {
 		_ = m.file.Sync()
 		_ = m.file.Close()
@@ -821,6 +828,9 @@ func (m *MeteringLogger) computeSpoolBytesLocked() int64 {
 			}
 		}
 	}
+	if m.bw != nil {
+		total += int64(m.bw.Buffered())
+	}
 	return total
 }
 
@@ -850,12 +860,19 @@ func (m *MeteringLogger) LogQueryErr(entry MeteringEntry) error {
 	defer m.mu.Unlock()
 
 	if m.maxSpoolBytes > 0 {
-		spoolBytes := m.computeSpoolBytesLocked()
-		if spoolBytes+int64(len(line)) > m.maxSpoolBytes {
-			m.spoolFull.Store(true)
-			m.appendErrors.Add(1)
-			m.recordErrorLocked("spool limit exceeded", ErrMeteringSpoolFull)
-			return ErrMeteringSpoolFull
+		if !m.spoolSynced {
+			m.spoolBytes = m.computeSpoolBytesLocked()
+			m.spoolSynced = true
+		}
+		if m.spoolBytes+int64(len(line)) > m.maxSpoolBytes {
+			// Re-verify from disk once in case a concurrent flush or cleanup freed spool space.
+			m.spoolBytes = m.computeSpoolBytesLocked()
+			if m.spoolBytes+int64(len(line)) > m.maxSpoolBytes {
+				m.spoolFull.Store(true)
+				m.appendErrors.Add(1)
+				m.recordErrorLocked("spool limit exceeded", ErrMeteringSpoolFull)
+				return ErrMeteringSpoolFull
+			}
 		}
 	}
 
@@ -864,13 +881,28 @@ func (m *MeteringLogger) LogQueryErr(entry MeteringEntry) error {
 		m.recordErrorLocked("open active metering log", err)
 		return err
 	}
-	n, err := m.file.WriteString(line)
+	var (
+		n   int
+		err error
+	)
+	if m.bw != nil {
+		n, err = m.bw.WriteString(line)
+	} else {
+		n, err = m.file.WriteString(line)
+	}
 	if err != nil {
 		m.appendErrors.Add(1)
 		m.recordErrorLocked("write metering log", err)
 		return err
 	}
 	if m.syncOnWrite {
+		if m.bw != nil {
+			if ferr := m.bw.Flush(); ferr != nil {
+				m.appendErrors.Add(1)
+				m.recordErrorLocked("flush metering log", ferr)
+				return ferr
+			}
+		}
 		if serr := m.file.Sync(); serr != nil {
 			m.appendErrors.Add(1)
 			m.recordErrorLocked("sync metering log", serr)
@@ -878,6 +910,7 @@ func (m *MeteringLogger) LogQueryErr(entry MeteringEntry) error {
 		}
 	}
 	m.currentSize += int64(n)
+	m.spoolBytes += int64(n)
 	m.spoolFull.Store(false)
 	if m.currentSize >= m.maxFileBytes {
 		if rerr := m.rotateLocked(true); rerr != nil {
@@ -906,6 +939,13 @@ func (m *MeteringLogger) FlushNow(ctx context.Context) error {
 	m.mu.Unlock()
 
 	flushErr := m.flushPendingFiles(ctx)
+	if m.maxSpoolBytes > 0 {
+		m.mu.Lock()
+		m.spoolBytes = m.computeSpoolBytesLocked()
+		m.spoolSynced = true
+		m.spoolFull.Store(m.spoolBytes >= m.maxSpoolBytes)
+		m.mu.Unlock()
+	}
 	if rotateErr != nil {
 		return rotateErr
 	}
@@ -931,6 +971,7 @@ func (m *MeteringLogger) ensureOpenLocked() error {
 		return err
 	}
 	m.file = f
+	m.bw = bufio.NewWriterSize(f, 64*1024)
 	m.currentSize = info.Size()
 	return nil
 }
@@ -962,6 +1003,12 @@ func batchIDFromFilename(name string) (string, bool) {
 }
 
 func (m *MeteringLogger) rotateLocked(notify bool) error {
+	if m.bw != nil {
+		if err := m.bw.Flush(); err != nil {
+			return fmt.Errorf("flush active metering log: %w", err)
+		}
+		m.bw = nil
+	}
 	if m.file != nil {
 		if err := m.file.Sync(); err != nil {
 			return fmt.Errorf("sync active metering log: %w", err)
@@ -1168,6 +1215,7 @@ func (m *MeteringLogger) flushFile(ctx context.Context, path string) error {
 	}
 	m.mu.Lock()
 	m.lastFlushedAt = time.Now().UTC()
+	m.spoolSynced = false
 	m.mu.Unlock()
 	return nil
 }
@@ -1194,6 +1242,8 @@ func (m *MeteringLogger) Status(ctx context.Context) MeteringStatus {
 		LastFlushedAt:  m.lastFlushedAt,
 	}
 	st.SpoolBytes = m.computeSpoolBytesLocked()
+	m.spoolBytes = st.SpoolBytes
+	m.spoolSynced = true
 	m.mu.Unlock()
 
 	if ents, err := os.ReadDir(m.logDir); err == nil {

@@ -29,12 +29,17 @@ type PageserverGRPCConfig struct {
 	RequestTimeout time.Duration
 }
 
+const defaultPageserverGRPCPoolSize = 4
+
 // PageserverGRPCBackend implements StorageBackend and SnapshotProvider by
 // communicating with a standalone AIR Pageserver over gRPC.
 type PageserverGRPCBackend struct {
-	cfg    PageserverGRPCConfig
-	conn   *grpc.ClientConn
-	client pb.PageserverServiceClient
+	cfg     PageserverGRPCConfig
+	conn    *grpc.ClientConn
+	conns   []*grpc.ClientConn
+	client  pb.PageserverServiceClient
+	clients []pb.PageserverServiceClient
+	rrNext  atomic.Uint64
 
 	requestsTotal atomic.Uint64
 	failuresTotal atomic.Uint64
@@ -45,6 +50,14 @@ type PageserverGRPCBackend struct {
 	genMu        sync.RWMutex
 	genCache     map[string]cachedTenantInfo
 	tenantInfoSF singleflight.Group
+}
+
+func (b *PageserverGRPCBackend) pickClient() pb.PageserverServiceClient {
+	if len(b.clients) <= 1 {
+		return b.client
+	}
+	idx := b.rrNext.Add(1) % uint64(len(b.clients))
+	return b.clients[idx]
 }
 
 // NewPageserverGRPCBackend dials a standalone AIR Pageserver over gRPC.
@@ -59,37 +72,54 @@ func NewPageserverGRPCBackend(cfg PageserverGRPCConfig) (*PageserverGRPCBackend,
 	if err != nil {
 		return nil, err
 	}
-	conn, err := grpc.NewClient(
-		cfg.Addr,
-		dialOption,
-		grpc.WithKeepaliveParams(keepalive.ClientParameters{
-			Time:                30 * time.Second,
-			Timeout:             5 * time.Second,
-			PermitWithoutStream: true,
-		}),
-		grpc.WithDefaultCallOptions(
-			grpc.MaxCallRecvMsgSize(maxPageserverGRPCMsgBytes),
-			grpc.MaxCallSendMsgSize(maxPageserverGRPCMsgBytes),
-		),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("readadapter: dial pageserver gRPC %s: %w", cfg.Addr, err)
+	poolSize := defaultPageserverGRPCPoolSize
+	conns := make([]*grpc.ClientConn, 0, poolSize)
+	clients := make([]pb.PageserverServiceClient, 0, poolSize)
+	for i := 0; i < poolSize; i++ {
+		conn, err := grpc.NewClient(
+			cfg.Addr,
+			dialOption,
+			grpc.WithKeepaliveParams(keepalive.ClientParameters{
+				Time:                30 * time.Second,
+				Timeout:             5 * time.Second,
+				PermitWithoutStream: true,
+			}),
+			grpc.WithDefaultCallOptions(
+				grpc.MaxCallRecvMsgSize(maxPageserverGRPCMsgBytes),
+				grpc.MaxCallSendMsgSize(maxPageserverGRPCMsgBytes),
+			),
+		)
+		if err != nil {
+			for _, c := range conns {
+				_ = c.Close()
+			}
+			return nil, fmt.Errorf("readadapter: dial pageserver gRPC %s: %w", cfg.Addr, err)
+		}
+		conns = append(conns, conn)
+		clients = append(clients, pb.NewPageserverServiceClient(conn))
 	}
 	return &PageserverGRPCBackend{
 		cfg:         cfg,
-		conn:        conn,
-		client:      pb.NewPageserverServiceClient(conn),
+		conn:        conns[0],
+		conns:       conns,
+		client:      clients[0],
+		clients:     clients,
 		latencyHist: prom.NewHistogram(nil),
 		genCache:    make(map[string]cachedTenantInfo),
 	}, nil
 }
 
-// Close closes the underlying gRPC client connection.
+// Close closes the underlying gRPC client connections.
 func (b *PageserverGRPCBackend) Close() error {
-	if b.conn == nil {
-		return nil
+	var firstErr error
+	for _, c := range b.conns {
+		if c != nil {
+			if err := c.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
 	}
-	return b.conn.Close()
+	return firstErr
 }
 
 // Stats returns live request, in-flight, and failure counters.
@@ -172,7 +202,7 @@ func (b *PageserverGRPCBackend) GetTenantInfo(ctx context.Context, tenantID stri
 		defer baseCancel()
 		rctx, rcancel := b.withContext(baseCtx)
 		defer rcancel()
-		resp, err := b.client.GetTenantInfo(rctx, &pb.PageserverTenantRequest{TenantId: tenantID})
+		resp, err := b.pickClient().GetTenantInfo(rctx, &pb.PageserverTenantRequest{TenantId: tenantID})
 		if err != nil {
 			mapped := b.mapErr(err)
 			debugf("ps-grpc", "GetTenantInfo tenant=%s err=%v dur=%s", tenantID, mapped, time.Since(start))
@@ -217,7 +247,7 @@ func (b *PageserverGRPCBackend) GetModifiedBlocksSince(ctx context.Context, tena
 
 	rctx, cancel := b.withContext(ctx)
 	defer cancel()
-	resp, err := b.client.GetModifiedBlocksSince(rctx, &pb.GetModifiedBlocksRequest{
+	resp, err := b.pickClient().GetModifiedBlocksSince(rctx, &pb.GetModifiedBlocksRequest{
 		TenantId: tenantID,
 		SinceLsn: sinceLSN,
 	})
@@ -302,7 +332,7 @@ func (b *PageserverGRPCBackend) GetPageAtLSN(ctx context.Context, tenantID strin
 	defer cancel()
 
 	if key.Kind == pageserver.KeyKindSLRU {
-		resp, err := b.client.GetSLRUPage(rctx, &pb.GetSLRUPageRequest{
+		resp, err := b.pickClient().GetSLRUPage(rctx, &pb.GetSLRUPageRequest{
 			TenantId: tenantID,
 			Kind:     key.SpcOID,
 			BlockNum: key.BlockNum,
@@ -324,7 +354,7 @@ func (b *PageserverGRPCBackend) GetPageAtLSN(ctx context.Context, tenantID strin
 		return resp.GetPage(), nil
 	}
 
-	resp, err := b.client.GetPageAtLSN(rctx, &pb.GetPageAtLSNRequest{
+	resp, err := b.pickClient().GetPageAtLSN(rctx, &pb.GetPageAtLSNRequest{
 		TenantId: tenantID,
 		Key: &pb.StorageKey{
 			Kind:      uint32(key.Kind),
@@ -366,7 +396,7 @@ func (b *PageserverGRPCBackend) GetPageBatch(ctx context.Context, tenantID strin
 
 	rctx, cancel := b.withContext(ctx)
 	defer cancel()
-	resp, err := b.client.GetPageBatch(rctx, &pb.GetPageBatchRequest{
+	resp, err := b.pickClient().GetPageBatch(rctx, &pb.GetPageBatchRequest{
 		TenantId:   tenantID,
 		SpcOid:     spcOID,
 		DbOid:      dbOID,
@@ -399,7 +429,7 @@ func (b *PageserverGRPCBackend) GetRelSize(ctx context.Context, tenantID string,
 
 	rctx, cancel := b.withContext(ctx)
 	defer cancel()
-	resp, err := b.client.GetRelSize(rctx, &pb.GetRelRequest{
+	resp, err := b.pickClient().GetRelSize(rctx, &pb.GetRelRequest{
 		TenantId:  tenantID,
 		SpcOid:    spcOID,
 		DbOid:     dbOID,
@@ -430,7 +460,7 @@ func (b *PageserverGRPCBackend) GetRelExists(ctx context.Context, tenantID strin
 
 	rctx, cancel := b.withContext(ctx)
 	defer cancel()
-	resp, err := b.client.GetRelExists(rctx, &pb.GetRelRequest{
+	resp, err := b.pickClient().GetRelExists(rctx, &pb.GetRelRequest{
 		TenantId:  tenantID,
 		SpcOid:    spcOID,
 		DbOid:     dbOID,

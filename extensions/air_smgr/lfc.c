@@ -303,7 +303,7 @@ air_lfc_lookup(const char *lfc_dir,
 
 	LWLockAcquire(lfc_state->lock, LW_SHARED);
 	slot = find_slot_locked(rlocator, forknum, blocknum);
-	if (slot >= 0 && lfc_state->slots[slot].lsn >= min_lsn)
+	if (slot >= 0 && (min_lsn == InvalidXLogRecPtr || lfc_state->slots[slot].lsn >= min_lsn))
 	{
 		ssize_t		n = pread(fd, buffer, BLCKSZ, (off_t) slot * BLCKSZ);
 
@@ -470,12 +470,12 @@ air_relmeta_extend(RelFileLocator rlocator, ForkNumber forknum, BlockNumber min_
 		{
 			m->status = 1;
 			m->nblocks = min_nblocks;
+			m->exact = false;
 		}
 		else if (m->nblocks < min_nblocks)
 		{
 			m->nblocks = min_nblocks;
 		}
-		m->exact = false;
 	}
 	LWLockRelease(lfc_state->lock);
 }

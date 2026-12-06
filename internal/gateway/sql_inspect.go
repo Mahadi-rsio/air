@@ -18,9 +18,63 @@ func IsSessionPinningSQL(sql string) bool {
 	if strings.TrimSpace(sql) == "" {
 		return false
 	}
+	if !mayContainSessionPinningKeyword(sql) {
+		return false
+	}
 	script := ParseSQLAST(sql)
 	for _, st := range script.Statements {
 		if st.SessionPinning {
+			return true
+		}
+	}
+	return false
+}
+
+// mayContainSessionPinningKeyword performs a zero-allocation case-insensitive substring
+// scan for any token prefix that can trigger SessionPinning in ParseSQLAST.
+func mayContainSessionPinningKeyword(sql string) bool {
+	return containsFoldASCII(sql, "listen") ||
+		containsFoldASCII(sql, "temp") ||
+		containsFoldASCII(sql, "advisory") ||
+		containsFoldASCII(sql, "role") ||
+		containsFoldASCII(sql, "authorization") ||
+		containsFoldASCII(sql, "hold") ||
+		containsFoldASCII(sql, "set_config") ||
+		containsFoldASCII(sql, "declare") ||
+		containsFoldASCII(sql, "prepare") ||
+		containsFoldASCII(sql, "discard") ||
+		containsFoldASCII(sql, "reset") ||
+		containsFoldASCII(sql, "load")
+}
+
+func containsFoldASCII(s, needleLower string) bool {
+	n := len(needleLower)
+	if n == 0 || len(s) < n {
+		return false
+	}
+	first := needleLower[0]
+	firstUpper := first - 32
+	if first < 'a' || first > 'z' {
+		firstUpper = first
+	}
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c != first && c != firstUpper {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			sc := s[i+j]
+			if sc >= 'A' && sc <= 'Z' {
+				sc += 32
+			}
+			if sc != needleLower[j] {
+				match = false
+				break
+			}
+		}
+		if match {
 			return true
 		}
 	}

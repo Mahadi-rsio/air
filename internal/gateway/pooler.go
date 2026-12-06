@@ -3947,10 +3947,29 @@ func relayUntilReadyWithAllHooks(b *BackendConn, client io.ReadWriter, holdCommi
 			return stats, txStatus, hadErr, false
 		}
 	}
+	const relayFlushThreshold = 32 * 1024
+	var outBuf []byte
+	flushOut := func() bool {
+		if len(outBuf) == 0 {
+			return true
+		}
+		if _, err := client.Write(outBuf); err != nil {
+			return false
+		}
+		outBuf = outBuf[:0]
+		return true
+	}
+	nextDeadlineRefresh := time.Now()
+	_ = b.Conn.SetReadDeadline(nextDeadlineRefresh.Add(35 * time.Second))
+	nextDeadlineRefresh = nextDeadlineRefresh.Add(5 * time.Second)
 	for {
-		_ = b.Conn.SetReadDeadline(time.Now().Add(35 * time.Second))
+		if now := time.Now(); now.After(nextDeadlineRefresh) {
+			_ = b.Conn.SetReadDeadline(now.Add(35 * time.Second))
+			nextDeadlineRefresh = now.Add(5 * time.Second)
+		}
 		t, body, releaseSlab, err := ReadPGPacketSlab(b.Conn)
 		if err != nil {
+			_ = flushOut()
 			return stats, txStatus, hadErr, false
 		}
 		stats.bytesOut += uint64(5 + len(body))
@@ -3979,25 +3998,42 @@ func relayUntilReadyWithAllHooks(b *BackendConn, client io.ReadWriter, holdCommi
 			holding = true
 		}
 
-		msg := BuildPGMessage(t, body)
 		var txByte byte
 		if t == 'Z' && len(body) > 0 {
 			txByte = body[0]
 		}
-		releaseSlab()
-
-		if t == 'Z' && txByte != 0 {
-			txStatus = txByte
-			if onBeforeReady != nil {
-				onBeforeReady(txStatus)
-			}
-		}
+		pktLen := uint32(4 + len(body))
+		var hdr [5]byte
+		hdr[0] = t
+		hdr[1] = byte(pktLen >> 24)
+		hdr[2] = byte(pktLen >> 16)
+		hdr[3] = byte(pktLen >> 8)
+		hdr[4] = byte(pktLen)
 
 		if holding {
-			heldMsgs = append(heldMsgs, msg...)
+			heldMsgs = append(heldMsgs, hdr[:]...)
+			heldMsgs = append(heldMsgs, body...)
+			releaseSlab()
+			if t == 'Z' && txByte != 0 {
+				txStatus = txByte
+				if onBeforeReady != nil {
+					onBeforeReady(txStatus)
+				}
+			}
 		} else {
-			if _, err := client.Write(msg); err != nil {
-				return stats, txStatus, hadErr, false
+			outBuf = append(outBuf, hdr[:]...)
+			outBuf = append(outBuf, body...)
+			releaseSlab()
+			if t == 'Z' && txByte != 0 {
+				txStatus = txByte
+				if onBeforeReady != nil {
+					onBeforeReady(txStatus)
+				}
+			}
+			if len(outBuf) >= relayFlushThreshold || t == 'Z' || t == 'G' || t == 'E' || synthTr != nil {
+				if !flushOut() {
+					return stats, txStatus, hadErr, false
+				}
 			}
 			if synthTr != nil && t != 'Z' {
 				if !synthTr.onBackendMsg(t, client) {
@@ -4007,12 +4043,18 @@ func relayUntilReadyWithAllHooks(b *BackendConn, client io.ReadWriter, holdCommi
 		}
 
 		if t == 'G' {
+			if !flushOut() {
+				return stats, txStatus, hadErr, false
+			}
 			if !relayCopyIn(b, client) {
 				return stats, txStatus, hadErr, false
 			}
 			continue
 		}
 		if t == 'Z' && txByte != 0 {
+			if !flushOut() {
+				return stats, txStatus, hadErr, false
+			}
 			if onCommit != nil {
 				onCommit(b, txStatus, hadErr, sawCommitTag, sawRollbackTag)
 			}

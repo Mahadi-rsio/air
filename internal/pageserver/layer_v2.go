@@ -58,13 +58,12 @@ func getV2Zstd() (*zstd.Encoder, *zstd.Decoder, error) {
 	v2ZstdOnce.Do(func() {
 		v2ZstdEnc, v2ZstdErr = zstd.NewWriter(nil,
 			zstd.WithEncoderLevel(zstd.SpeedDefault),
-			zstd.WithEncoderConcurrency(1),
 			zstd.WithWindowSize(64*1024),
 		)
 		if v2ZstdErr != nil {
 			return
 		}
-		v2ZstdDec, v2ZstdErr = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+		v2ZstdDec, v2ZstdErr = zstd.NewReader(nil)
 	})
 	return v2ZstdEnc, v2ZstdDec, v2ZstdErr
 }
@@ -855,8 +854,25 @@ func (s *LayerStore) lookupKeysInLayerV2(ctx context.Context, meta LayerMeta, id
 	}
 
 	decompressedChunks := make(map[uint32][]byte, len(uniqueChunks))
+	var missingChunks []uint32
 	if s.decodedChunks != nil {
 		for _, cIdx := range uniqueChunks {
+			dKey := DecodedChunkKey{
+				TenantID:   meta.TenantID,
+				Generation: meta.Generation,
+				LayerID:    meta.R2Key,
+				ChunkIdx:   cIdx,
+				KeyEpoch:   keyEpoch,
+			}
+			if chunkRaw, ok := s.decodedChunks.Get(dKey); ok {
+				decompressedChunks[cIdx] = chunkRaw
+			} else {
+				missingChunks = append(missingChunks, cIdx)
+			}
+		}
+		if len(missingChunks) == 1 {
+			// Single miss: use GetOrDecode for singleflight deduplication across concurrent readers.
+			cIdx := missingChunks[0]
 			cm := idxData.chunks[cIdx]
 			dKey := DecodedChunkKey{
 				TenantID:   meta.TenantID,
@@ -872,16 +888,21 @@ func (s *LayerStore) lookupKeysInLayerV2(ctx context.Context, meta LayerMeta, id
 				return nil, err
 			}
 			decompressedChunks[cIdx] = chunkRaw
+			missingChunks = nil
 		}
 	} else {
+		missingChunks = uniqueChunks
+	}
+
+	if len(missingChunks) > 0 {
 		i := 0
-		for i < len(uniqueChunks) {
-			firstMeta := idxData.chunks[uniqueChunks[i]]
+		for i < len(missingChunks) {
+			firstMeta := idxData.chunks[missingChunks[i]]
 			spanStart := int64(firstMeta.Offset)
 			spanEnd := spanStart + int64(firstMeta.CipherLen)
 			j := i + 1
-			for j < len(uniqueChunks) {
-				cm := idxData.chunks[uniqueChunks[j]]
+			for j < len(missingChunks) {
+				cm := idxData.chunks[missingChunks[j]]
 				nextStart := int64(cm.Offset)
 				nextEnd := nextStart + int64(cm.CipherLen)
 				if nextStart-spanEnd > coalesceGapBytes || nextEnd-spanStart > maxCoalescedSpan {
@@ -898,7 +919,7 @@ func (s *LayerStore) lookupKeysInLayerV2(ctx context.Context, meta LayerMeta, id
 				return nil, err
 			}
 			for k := i; k < j; k++ {
-				cIdx := uniqueChunks[k]
+				cIdx := missingChunks[k]
 				cm := idxData.chunks[cIdx]
 				relOff := int64(cm.Offset) - spanStart
 				cipherSlice := spanBuf[relOff : relOff+int64(cm.CipherLen)]
@@ -915,6 +936,16 @@ func (s *LayerStore) lookupKeysInLayerV2(ctx context.Context, meta LayerMeta, id
 					}
 				}
 				decompressedChunks[cIdx] = chunkRaw
+				if s.decodedChunks != nil {
+					dKey := DecodedChunkKey{
+						TenantID:   meta.TenantID,
+						Generation: meta.Generation,
+						LayerID:    meta.R2Key,
+						ChunkIdx:   cIdx,
+						KeyEpoch:   keyEpoch,
+					}
+					s.decodedChunks.Put(dKey, chunkRaw)
+				}
 			}
 			i = j
 		}

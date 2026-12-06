@@ -745,40 +745,81 @@ func (cur *pgVTabCursor) fetchVisibleTuplesByTIDs(ctx context.Context, tids []It
 	// 8 KiB page can hold at most (8192-24)/4 = 2042 line pointers -> 32 uint64 words = 2048 bits on stack (zero heap allocs).
 	var visitedBits [32]uint64
 
-	var heapPageBuf [PGPageSize]byte
-	i := 0
-	for i < len(tids) {
+	// Group TIDs by distinct block number first, then fetch contiguous block runs
+	// in batches of up to 16 pages via ReadPagesInto to eliminate N+1 page RPCs.
+	type blockGroup struct {
+		blkNum uint32
+		tids   []ItemPointer
+	}
+	var groups []blockGroup
+	for i := 0; i < len(tids); {
 		blkNum := tids[i].BlockNum
 		j := i + 1
 		for j < len(tids) && tids[j].BlockNum == blkNum {
 			j++
 		}
-		group := tids[i:j]
+		if blkNum < cur.nblocks {
+			groups = append(groups, blockGroup{blkNum: blkNum, tids: tids[i:j]})
+		}
 		i = j
+	}
 
+	const maxHeapBatchBlocks = 16
+	var singlePageBuf [PGPageSize]byte
+	var batchBuf []byte
+
+	for gi := 0; gi < len(groups); {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if blkNum >= cur.nblocks {
-			// Stale index entry pointing beyond current relation size at snapshot -> skip safely
-			continue
+		startBlk := groups[gi].blkNum
+		gj := gi + 1
+		for gj < len(groups) &&
+			groups[gj].blkNum == startBlk+uint32(gj-gi) &&
+			(gj-gi) < maxHeapBatchBlocks {
+			gj++
 		}
-		if err := cur.spec.Adapter.ReadPageInto(ctx, cur.rel, cur.snap, blkNum, heapPageBuf[:]); err != nil {
-			return err
+		runLen := uint32(gj - gi)
+		var pagesSlice []byte
+		if runLen == 1 {
+			if err := cur.spec.Adapter.ReadPageInto(ctx, cur.rel, cur.snap, startBlk, singlePageBuf[:]); err != nil {
+				return err
+			}
+			pagesSlice = singlePageBuf[:]
+			vtabPagesRead.Add(1)
+		} else {
+			needBytes := int(runLen) * PGPageSize
+			if cap(batchBuf) < needBytes {
+				batchBuf = make([]byte, needBytes)
+			} else {
+				batchBuf = batchBuf[:needBytes]
+			}
+			got, err := cur.spec.Adapter.ReadPagesInto(ctx, cur.rel, cur.snap, startBlk, runLen, batchBuf)
+			if err != nil {
+				return err
+			}
+			if got < runLen {
+				runLen = got
+			}
+			pagesSlice = batchBuf[:int(runLen)*PGPageSize]
+			vtabPagesRead.Add(uint64(runLen))
 		}
-		pageData := heapPageBuf[:]
-		vtabPagesRead.Add(1)
-		if IsZeroPage(pageData) {
-			continue
-		}
-		phdr, err := ParsePageHeader(pageData)
-		if err != nil {
-			return err
-		}
-		cur.lpBuf = ParseLinePointersInto(pageData, phdr, cur.lpBuf)
-		visitedBits = [32]uint64{}
 
-		for _, tid := range group {
+		for offset := uint32(0); offset < runLen; offset++ {
+			grp := groups[gi+int(offset)]
+			group := grp.tids
+			pageData := pagesSlice[int(offset)*PGPageSize : int(offset+1)*PGPageSize]
+			if IsZeroPage(pageData) {
+				continue
+			}
+			phdr, err := ParsePageHeader(pageData)
+			if err != nil {
+				return err
+			}
+			cur.lpBuf = ParseLinePointersInto(pageData, phdr, cur.lpBuf)
+			visitedBits = [32]uint64{}
+
+			for _, tid := range group {
 			curOff := tid.OffNum
 			if curOff == 0 {
 				continue
@@ -836,7 +877,7 @@ func (cur *pgVTabCursor) fetchVisibleTuplesByTIDs(ctx context.Context, tids []It
 				// If this tuple was HOT-updated on the same page, follow t_ctid to the next version in the HOT chain!
 				if (thdr.Infomask2 & HeapHOTUpdate) != 0 {
 					ctid := ParseHeapTupleCTID(tup)
-					if ctid.BlockNum == blkNum && ctid.OffNum != curOff && ctid.OffNum >= 1 {
+					if ctid.BlockNum == grp.blkNum && ctid.OffNum != curOff && ctid.OffNum >= 1 {
 						curOff = ctid.OffNum
 						continue
 					}
@@ -844,6 +885,8 @@ func (cur *pgVTabCursor) fetchVisibleTuplesByTIDs(ctx context.Context, tids []It
 				break
 			}
 		}
+		}
+		gi = gj
 	}
 
 	if cur.numRows == 0 {

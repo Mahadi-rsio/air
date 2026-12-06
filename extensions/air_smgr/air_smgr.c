@@ -259,6 +259,13 @@ air_readv(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 		  void **buffers, BlockNumber nblocks)
 {
 	XLogRecPtr	lsn = current_read_lsn();
+	/*
+	 * On a primary, every relation write/extend updates the LFC via air_lfc_insert
+	 * and every truncate/unlink invalidates affected LFC slots. Using the global
+	 * WAL insert LSN as min_lsn would falsely invalidate every unmodified page in
+	 * the LFC whenever any table is written. Enforce min_lsn only during recovery.
+	 */
+	XLogRecPtr	lfc_min_lsn = RecoveryInProgress() ? lsn : InvalidXLogRecPtr;
 	BlockNumber i = 0;
 	char		errbuf[256];
 
@@ -269,28 +276,32 @@ air_readv(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 						   reln->smgr_rlocator.locator,
 						   forknum,
 						   blocknum + i,
-						   lsn,
+						   lfc_min_lsn,
 						   buffers[i]))
 		{
 			i++;
 			continue;
 		}
 
-		/* Coalesce contiguous LFC misses into one Pageserver batch RPC */
+		/* Coalesce contiguous LFC misses into one Pageserver batch RPC (max 128 blocks) */
 		{
 			BlockNumber run_start = i;
 			BlockNumber run_len = 1;
+			bool		hit_after_run = false;
 
-			while (run_start + run_len < nblocks)
+			while (run_start + run_len < nblocks && run_len < 128)
 			{
 				if (air_lfc_lookup(air_lfc_dir,
 								   air_tenant_id,
 								   reln->smgr_rlocator.locator,
 								   forknum,
 								   blocknum + run_start + run_len,
-								   lsn,
+								   lfc_min_lsn,
 								   buffers[run_start + run_len]))
+				{
+					hit_after_run = true;
 					break;
+				}
 				run_len++;
 			}
 
@@ -322,7 +333,7 @@ air_readv(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 			}
 
 			i = run_start + run_len;
-			if (i < nblocks)
+			if (hit_after_run && i < nblocks)
 				i++;			/* The block that ended the miss run already hit LFC */
 		}
 	}
