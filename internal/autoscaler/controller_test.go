@@ -1340,3 +1340,83 @@ func TestGatewayBurstScalesGoMemLimitAndReportsReadinessReason(t *testing.T) {
 		t.Fatalf("expected scale_out_admitted with ActiveMachines>=1, got %+v", res3)
 	}
 }
+
+func TestScaleOutWaitsUntilNewBurstAlsoReachesHighMem(t *testing.T) {
+	baseline := Machine{
+		ID:     "m_baseline",
+		Region: "sin",
+		State:  "started",
+		Config: MachineConfig{
+			Image: "registry.fly.io/air-pg-server:latest",
+			Guest: GuestConfig{CPUKind: "shared", CPUs: 2, MemoryMB: 1024},
+		},
+	}
+	vol := Volume{ID: "vol_base", Name: "air_server_data", Region: "sin", State: "created", SizeGB: 10, AttachedMachineID: "m_baseline"}
+	fly := newMockFly([]Machine{baseline}, []Volume{vol})
+	prober := newMockProber(0, 0)
+	prober.memTotalBytes = 1024 * 1024 * 1024
+	prober.memUsedBytes = 750 * 1024 * 1024
+	prober.memUtilPct = 70.0
+
+	cfg := testConfig(t)
+	cfg.AppName = "air-pg-server"
+	cfg.TargetType = "server"
+	cfg.Mode = ModeEnforce
+	cfg.MaxReplicas = 10
+	cfg.HighMemUtilPct = 65
+	cfg.SustainedHighTicks = 1
+	cfg.ScaleOutCooldown = 0
+	cfg.BurstTiers = parseBurstTiers("shared:1:1024,shared:2:2048", "shared")
+
+	store, err := NewStore(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := NewController(cfg, store, fly, prober)
+	hub := NewSocketMetricsHub(65)
+	ctrl.SetSocketHub(hub)
+
+	report := func(id string, used, total uint64, pct float64) {
+		var f SocketMetricsFrame
+		f.MachineID = id
+		f.Memory.UsedBytes = used
+		f.Memory.TotalBytes = total
+		f.Memory.UtilPct = pct
+		hub.Record(f, time.Now())
+	}
+
+	// Only baseline exists at 70% -> creates 1GB burst #1.
+	report("m_baseline", 700<<20, 1000<<20, 70.0)
+	res, err := ctrl.HandleTick(context.Background(), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Action != "scale_out_admitted" {
+		t.Fatalf("expected first burst scale_out_admitted, got %+v", res)
+	}
+	burst1ID := res.MachineID
+
+	// Baseline is still at 70%, but burst #1 is at 20% -> must NOT scale out again.
+	report("m_baseline", 700<<20, 1000<<20, 70.0)
+	report(burst1ID, 200<<20, 1000<<20, 20.0)
+	res2, err := ctrl.HandleTick(context.Background(), 2000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.Action != "noop" {
+		t.Fatalf("expected noop while burst #1 is at 20%% RAM, got %+v", res2)
+	}
+
+	// Once burst #1 ALSO reaches 66% RAM -> creates 2GB burst #2.
+	report(burst1ID, 660<<20, 1000<<20, 66.0)
+	res3, err := ctrl.HandleTick(context.Background(), 3000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res3.Action != "scale_out_admitted" {
+		t.Fatalf("expected second burst once burst #1 reaches 66%%, got %+v", res3)
+	}
+	if got := fly.machines[res3.MachineID].Config.Guest.MemoryMB; got != 2048 {
+		t.Fatalf("expected second burst to be 2048MB, got %d", got)
+	}
+}

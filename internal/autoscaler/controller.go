@@ -351,6 +351,7 @@ func (c *Controller) reconcileInventory(machines []Machine, volumes []Volume, no
 type aggregatedMetrics struct {
 	PeakUtilPct    float64
 	PeakMemUtilPct float64
+	MinMemUtilPct  float64
 	AvgMemUtilPct  float64
 	ActiveConns    int64
 	MaxConns       int
@@ -366,6 +367,7 @@ func (c *Controller) collectGatewayMetrics(ctx context.Context, activeMachines [
 	var totalMax int
 	var peakUtilPct float64
 	var peakMemUtilPct float64
+	var minMemUtilPct float64
 	var sumMemUtilPct float64
 	var memSamples int
 	c.mu.Lock()
@@ -407,6 +409,9 @@ func (c *Controller) collectGatewayMetrics(ctx context.Context, activeMachines [
 				memPct = 100 * float64(gm.Memory.UsedBytes) / float64(gm.Memory.TotalBytes)
 			}
 			peakMemUtilPct = max(peakMemUtilPct, memPct)
+			if memSamples == 0 || memPct < minMemUtilPct {
+				minMemUtilPct = memPct
+			}
 			sumMemUtilPct += memPct
 			memSamples++
 		}
@@ -421,6 +426,7 @@ func (c *Controller) collectGatewayMetrics(ctx context.Context, activeMachines [
 	return aggregatedMetrics{
 		PeakUtilPct:    peakUtilPct,
 		PeakMemUtilPct: peakMemUtilPct,
+		MinMemUtilPct:  minMemUtilPct,
 		AvgMemUtilPct:  avgMem,
 		ActiveConns:    totalActive,
 		MaxConns:       totalMax,
@@ -546,7 +552,9 @@ func (c *Controller) HandleTick(ctx context.Context, nowMs int64) (TickResult, e
 		if highThresh <= 0 {
 			highThresh = 70
 		}
-		isHighLoad = metrics.PeakMemUtilPct >= highThresh
+		// Scale out only when every active server has reached the RAM threshold
+		// (so a new burst tier is added only after the previous burst also fills up).
+		isHighLoad = metrics.MinMemUtilPct >= highThresh
 		if c.cfg.LowMemUtilPct > 0 {
 			isLowLoad = !isHighLoad && utilPct <= c.cfg.LowMemUtilPct
 		}
@@ -554,7 +562,7 @@ func (c *Controller) HandleTick(ctx context.Context, nowMs int64) (TickResult, e
 		utilPct = (float64(metrics.ActiveConns) / float64(metrics.MaxConns)) * 100.0
 		spareConns = max(0, metrics.MaxConns-int(metrics.ActiveConns))
 		isHighLoad = metrics.PeakUtilPct >= c.cfg.HighConnUtilPct || spareConns < c.cfg.MinSpareConns ||
-			(c.cfg.HighMemUtilPct > 0 && metrics.PeakMemUtilPct >= c.cfg.HighMemUtilPct)
+			(c.cfg.HighMemUtilPct > 0 && metrics.MinMemUtilPct >= c.cfg.HighMemUtilPct)
 		isLowLoad = !isHighLoad && utilPct <= c.cfg.LowConnUtilPct && spareConns >= c.cfg.MinSpareConns*2
 	}
 
