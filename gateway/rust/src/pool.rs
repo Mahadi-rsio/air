@@ -1,6 +1,6 @@
 use crate::control::TenantRoute;
 use crate::pgwire::{
-    build_pg_message, build_startup_message, read_pg_packet, write_pg_packet, SSL_REQUEST_CODE,
+    build_startup_message, read_pg_packet, write_pg_packet, SSL_REQUEST_CODE,
 };
 use crate::scram::ScramClient;
 use dashmap::DashMap;
@@ -258,8 +258,66 @@ impl PoolManager {
     pub fn backend_count(&self) -> usize {
         self.total_backends.load(Ordering::Relaxed)
     }
-}
 
-pub fn build_reset_discard() -> Vec<u8> {
-    build_pg_message(b'Q', b"DISCARD ALL\0")
+    pub fn drain_tenant(&self, tid: &str) {
+        let mut guard = self.idle.lock();
+        if let Some(mut q) = guard.remove(tid) {
+            let n = q.len();
+            q.clear();
+            self.total_backends.fetch_sub(n, Ordering::Relaxed);
+        }
+    }
+
+    pub fn evict_expired_idle(&self, max_idle_secs: u64) {
+        let ttl = Duration::from_secs(max_idle_secs.max(10));
+        let mut guard = self.idle.lock();
+        let mut removed = 0usize;
+        guard.retain(|_, q| {
+            while let Some(front) = q.front() {
+                if front.last_used.elapsed() >= ttl {
+                    q.pop_front();
+                    removed += 1;
+                } else {
+                    break;
+                }
+            }
+            !q.is_empty()
+        });
+        if removed > 0 {
+            self.total_backends.fetch_sub(removed, Ordering::Relaxed);
+        }
+    }
+
+    pub async fn acquire_read_engine(
+        &self,
+        tenant_id: &str,
+        re_host: &str,
+        re_port: u16,
+        app_password: &str,
+    ) -> Result<BackendConn, String> {
+        let re_key = format!("__re__:{}", tenant_id);
+        {
+            let mut guard = self.idle.lock();
+            if let Some(q) = guard.get_mut(&re_key) {
+                while let Some(conn) = q.pop_back() {
+                    if conn.last_used.elapsed() < Duration::from_secs(60) {
+                        return Ok(conn);
+                    }
+                    self.total_backends.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let route = TenantRoute {
+            tenant_id: tenant_id.to_string(),
+            state: "ACTIVE".to_string(),
+            host: re_host.to_string(),
+            port: re_port,
+            app_password: app_password.to_string(),
+            generation: String::new(),
+        };
+        let mut conn = self.dial_backend(&route).await?;
+        conn.tenant_id = re_key;
+        self.total_backends.fetch_add(1, Ordering::Relaxed);
+        Ok(conn)
+    }
 }

@@ -1,4 +1,5 @@
 use dashmap::DashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -10,11 +11,23 @@ pub mod pb {
     tonic::include_proto!("air.db.v1");
 }
 
+pub mod readengine_pb {
+    tonic::include_proto!("air.readengine.v1");
+}
+
+pub mod pageserver_pb {
+    tonic::include_proto!("air.pageserver.v1");
+}
+
+use pageserver_pb::pageserver_service_client::PageserverServiceClient;
+use pageserver_pb::{PageserverEmpty, PageserverTenantRequest};
 use pb::air_db_control_client::AirDbControlClient;
 use pb::{
     BatchTouchActivityRequest, ListDatabasesRequest, TenantEventType, TenantRequest,
     WatchTenantsRequest,
 };
+use readengine_pb::read_engine_service_client::ReadEngineServiceClient;
+use readengine_pb::{ReadEngineEmpty, ReadEngineTenantRequest};
 
 #[derive(Clone, Debug)]
 pub struct TenantRoute {
@@ -23,6 +36,7 @@ pub struct TenantRoute {
     pub host: String,
     pub port: u16,
     pub app_password: String,
+    pub generation: String,
 }
 
 #[derive(Clone)]
@@ -31,7 +45,35 @@ pub struct ControlClient {
     token: String,
     default_host: String,
     pub routes: Arc<DashMap<String, TenantRoute>>,
+    pub synced: Arc<AtomicBool>,
     touch_set: Arc<Mutex<Vec<String>>>,
+}
+
+async fn dial_mesh_channel(
+    addr: &str,
+    ca_path: &str,
+    cert_path: &str,
+    key_path: &str,
+) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
+    let uri = if addr.starts_with("http") {
+        addr.to_string()
+    } else if !ca_path.is_empty() && !cert_path.is_empty() && !key_path.is_empty() {
+        format!("https://{}", addr)
+    } else {
+        format!("http://{}", addr)
+    };
+
+    let mut ep = Channel::from_shared(uri)?.connect_timeout(Duration::from_secs(5));
+    if !ca_path.is_empty() && !cert_path.is_empty() && !key_path.is_empty() {
+        let ca_pem = std::fs::read(ca_path)?;
+        let cert_pem = std::fs::read(cert_path)?;
+        let key_pem = std::fs::read(key_path)?;
+        let tls = ClientTlsConfig::new()
+            .ca_certificate(Certificate::from_pem(ca_pem))
+            .identity(Identity::from_pem(cert_pem, key_pem));
+        ep = ep.tls_config(tls)?;
+    }
+    Ok(ep.connect().await?)
 }
 
 impl ControlClient {
@@ -43,31 +85,13 @@ impl ControlClient {
         cert_path: &str,
         key_path: &str,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let ca_pem = std::fs::read(ca_path)?;
-        let cert_pem = std::fs::read(cert_path)?;
-        let key_pem = std::fs::read(key_path)?;
-
-        let tls = ClientTlsConfig::new()
-            .ca_certificate(Certificate::from_pem(ca_pem))
-            .identity(Identity::from_pem(cert_pem, key_pem));
-
-        let uri = if grpc_addr.starts_with("http") {
-            grpc_addr.to_string()
-        } else {
-            format!("https://{}", grpc_addr)
-        };
-
-        let channel = Channel::from_shared(uri)?
-            .tls_config(tls)?
-            .connect_timeout(Duration::from_secs(5))
-            .connect()
-            .await?;
-
+        let channel = dial_mesh_channel(grpc_addr, ca_path, cert_path, key_path).await?;
         Ok(Self {
             client: AirDbControlClient::new(channel),
             token,
             default_host,
             routes: Arc::new(DashMap::with_capacity(1024)),
+            synced: Arc::new(AtomicBool::new(false)),
             touch_set: Arc::new(Mutex::new(Vec::with_capacity(256))),
         })
     }
@@ -98,9 +122,11 @@ impl ControlClient {
                     host: self.default_host.clone(),
                     port: db.direct_port as u16,
                     app_password: String::new(),
+                    generation: String::new(),
                 },
             );
         }
+        self.synced.store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -133,6 +159,7 @@ impl ControlClient {
                                         host,
                                         port: r.port as u16,
                                         app_password: r.app_password,
+                                        generation: String::new(),
                                     },
                                 );
                             }
@@ -222,9 +249,131 @@ impl ControlClient {
             host,
             port: route.port as u16,
             app_password: route.app_password,
+            generation: String::new(),
         };
         self.routes.insert(tid.to_string(), entry.clone());
         self.record_touch(tid);
         Ok(entry)
+    }
+}
+
+#[derive(Clone)]
+pub struct ReadEngineClient {
+    client: ReadEngineServiceClient<Channel>,
+    token: String,
+    pub lsns: Arc<DashMap<String, u64>>,
+    pub healthy: Arc<AtomicBool>,
+}
+
+impl ReadEngineClient {
+    pub async fn connect(
+        addr: &str,
+        token: String,
+        ca_path: &str,
+        cert_path: &str,
+        key_path: &str,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let ch = dial_mesh_channel(addr, ca_path, cert_path, key_path).await?;
+        Ok(Self {
+            client: ReadEngineServiceClient::new(ch),
+            token,
+            lsns: Arc::new(DashMap::with_capacity(512)),
+            healthy: Arc::new(AtomicBool::new(true)),
+        })
+    }
+
+    fn auth_req<T>(&self, msg: T) -> Request<T> {
+        let mut req = Request::new(msg);
+        if let Ok(val) = MetadataValue::try_from(self.token.as_str()) {
+            req.metadata_mut().insert("x-air-internal-token", val);
+        }
+        req
+    }
+
+    pub async fn ensure_tenant(&self, tid: &str) -> Result<(), String> {
+        let mut c = self.client.clone();
+        c.ensure_tenant(self.auth_req(ReadEngineTenantRequest {
+            tenant_id: tid.to_string(),
+        }))
+        .await
+        .map_err(|e| e.message().to_string())?;
+        Ok(())
+    }
+
+    pub fn spawn_lsn_watcher(&self) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let mut c = me.client.clone();
+                if let Ok(resp) = c.watch_tenant_ls_ns(me.auth_req(ReadEngineEmpty {})).await {
+                    me.healthy.store(true, Ordering::Relaxed);
+                    let mut stream = resp.into_inner();
+                    while let Ok(Some(upd)) = stream.message().await {
+                        me.lsns.insert(upd.tenant_id, upd.lsn);
+                    }
+                } else {
+                    me.healthy.store(false, Ordering::Relaxed);
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+    }
+
+    pub async fn health(&self) -> bool {
+        let mut c = self.client.clone();
+        let ok = c
+            .health(self.auth_req(ReadEngineEmpty {}))
+            .await
+            .is_ok();
+        self.healthy.store(ok, Ordering::Relaxed);
+        ok
+    }
+}
+
+#[derive(Clone)]
+pub struct PageserverClient {
+    client: PageserverServiceClient<Channel>,
+    token: String,
+}
+
+impl PageserverClient {
+    pub async fn connect(
+        addr: &str,
+        token: String,
+        ca_path: &str,
+        cert_path: &str,
+        key_path: &str,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let ch = dial_mesh_channel(addr, ca_path, cert_path, key_path).await?;
+        Ok(Self {
+            client: PageserverServiceClient::new(ch),
+            token,
+        })
+    }
+
+    fn auth_req<T>(&self, msg: T) -> Request<T> {
+        let mut req = Request::new(msg);
+        if let Ok(val) = MetadataValue::try_from(self.token.as_str()) {
+            req.metadata_mut().insert("x-air-internal-token", val);
+        }
+        req
+    }
+
+    pub async fn health(&self) -> bool {
+        let mut c = self.client.clone();
+        c.health(self.auth_req(PageserverEmpty {})).await.is_ok()
+    }
+
+    pub async fn get_tenant_info(
+        &self,
+        tid: &str,
+    ) -> Result<pageserver_pb::PageserverTenantInfoResponse, String> {
+        let mut c = self.client.clone();
+        c.get_tenant_info(self.auth_req(PageserverTenantRequest {
+            tenant_id: tid.to_string(),
+        }))
+        .await
+        .map(|r| r.into_inner())
+        .map_err(|e| e.message().to_string())
     }
 }

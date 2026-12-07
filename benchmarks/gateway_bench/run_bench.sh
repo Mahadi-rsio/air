@@ -140,6 +140,8 @@ start_rust_gateway() {
     -e AIR_MESH_TLS_KEY=/run/air-tls/mesh-gateway.key \
     -e AIR_TLS_CERT=/run/air-tls/gateway.crt \
     -e AIR_TLS_KEY=/run/air-tls/gateway.key \
+    -e AIR_BACKEND_TLS_CA=/run/air-tls/ca.crt \
+    -e AIR_STRICT_SNI_BINDING=false \
     -e AIR_DB_GRPC_ADDR=air-bench-control:9090 \
     -e AIR_BACKEND_HOST=air-pg-backend \
     -e AIR_GATEWAY_ADDR=0.0.0.0:5432 \
