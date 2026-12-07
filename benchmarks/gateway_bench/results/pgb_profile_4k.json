@@ -1,0 +1,28 @@
+[
+  {
+    "timestamp": "2026-12-07T05:01:55Z",
+    "clients": 0,
+    "mem_current_mib": 10.11328125,
+    "mem_peak_mib": 13.97265625,
+    "anon_mib": 6.9140625,
+    "sock_mib": 0,
+    "slab_mib": 0.44385528564453125,
+    "file_mib": 1.84375,
+    "open_fds": 36,
+    "rss_mib": 24.23046875,
+    "cpu_percent": 0.09
+  },
+  {
+    "timestamp": "2026-12-07T05:03:19Z",
+    "clients": 4000,
+    "mem_current_mib": 145.6171875,
+    "mem_peak_mib": 149.296875,
+    "anon_mib": 126.4140625,
+    "sock_mib": 0,
+    "slab_mib": 16.034080505371094,
+    "file_mib": 1.84375,
+    "open_fds": 4224,
+    "rss_mib": 144.2421875,
+    "cpu_percent": 0.19
+  }
+]

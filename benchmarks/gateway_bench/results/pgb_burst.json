@@ -1,0 +1,11 @@
+{
+  "committed": 1000,
+  "drain_ms": 8013.606,
+  "failed": 0,
+  "mode": "burst",
+  "p50_ms": 5845.013,
+  "p99_ms": 7950.345,
+  "peak_concurrent": 1000,
+  "peak_mem_mib": 111.27734375,
+  "submitted": 1000
+}

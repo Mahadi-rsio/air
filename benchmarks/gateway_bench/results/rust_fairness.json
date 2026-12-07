@@ -1,0 +1,9 @@
+{
+  "before_fail": 0,
+  "before_ok": 9303,
+  "before_p99": 469.192,
+  "during_fail": 0,
+  "during_ok": 9951,
+  "during_p99": 46.648,
+  "mode": "fairness"
+}

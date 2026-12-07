@@ -1,0 +1,16 @@
+# syntax=docker/dockerfile:1.7
+
+FROM golang:1.26-alpine AS builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download
+COPY cmd/air-gw-bench/ ./cmd/air-gw-bench/
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out-air-gw-bench ./cmd/air-gw-bench
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates docker-cli
+COPY --from=builder /out-air-gw-bench /usr/local/bin/air-gw-bench
+ENTRYPOINT ["/usr/local/bin/air-gw-bench"]

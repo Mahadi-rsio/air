@@ -1,0 +1,12 @@
+{
+  "achieved_rps": 67,
+  "cpu_percent": 0,
+  "duration_sec": 15,
+  "logins_fail": 0,
+  "logins_ok": 1005,
+  "mode": "churn",
+  "offered_rate": 100,
+  "p50_ms": 5083.253,
+  "p99_ms": 7361.633,
+  "peak_mem_mib": 68.0234375
+}

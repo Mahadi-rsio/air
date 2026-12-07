@@ -1,0 +1,17 @@
+{
+  "mode": "writes",
+  "clients": 4000,
+  "offered_rate": 100,
+  "duration_sec": 20,
+  "submitted": 2012,
+  "committed": 660,
+  "read_ok": 679,
+  "failed": 2662,
+  "distinct_tenants": 558,
+  "achieved_write_tps": 33,
+  "write_p50_ms": 310.122,
+  "write_p95_ms": 4304.165,
+  "write_p99_ms": 4835.176,
+  "peak_mem_mib": 127.984375,
+  "avg_cpu_percent": 45.99636363636364
+}
