@@ -1,0 +1,93 @@
+[
+  {
+    "timestamp": "2026-12-07T07:38:05Z",
+    "clients": 0,
+    "mem_current_mib": 15.5078125,
+    "mem_peak_mib": 19.3984375,
+    "anon_mib": 14.49609375,
+    "sock_mib": 0,
+    "slab_mib": 0.34293365478515625,
+    "file_mib": 0,
+    "open_fds": 29,
+    "rss_mib": 19.5390625,
+    "cpu_percent": 0
+  },
+  {
+    "timestamp": "2026-12-07T07:38:43Z",
+    "clients": 1000,
+    "mem_current_mib": 42.4453125,
+    "mem_peak_mib": 45.82421875,
+    "anon_mib": 34.375,
+    "sock_mib": 0,
+    "slab_mib": 5.051536560058594,
+    "file_mib": 0,
+    "open_fds": 1285,
+    "rss_mib": 39.5078125,
+    "cpu_percent": 0
+  },
+  {
+    "timestamp": "2026-12-07T07:39:32Z",
+    "clients": 4000,
+    "mem_current_mib": 115.3984375,
+    "mem_peak_mib": 118.76953125,
+    "anon_mib": 94.515625,
+    "sock_mib": 0,
+    "slab_mib": 17.20427703857422,
+    "file_mib": 0,
+    "open_fds": 4285,
+    "rss_mib": 99.62109375,
+    "cpu_percent": 0
+  },
+  {
+    "timestamp": "2026-12-07T07:40:27Z",
+    "clients": 8000,
+    "mem_current_mib": 209.3359375,
+    "mem_peak_mib": 213.27734375,
+    "anon_mib": 170.4609375,
+    "sock_mib": 0,
+    "slab_mib": 34.53392791748047,
+    "file_mib": 0,
+    "open_fds": 8280,
+    "rss_mib": 175.59765625,
+    "cpu_percent": 0.01
+  },
+  {
+    "timestamp": "2026-12-07T07:41:11Z",
+    "clients": 10000,
+    "mem_current_mib": 244.94921875,
+    "mem_peak_mib": 254.328125,
+    "anon_mib": 205.37109375,
+    "sock_mib": 0,
+    "slab_mib": 38.16105651855469,
+    "file_mib": 0,
+    "open_fds": 10285,
+    "rss_mib": 210.4609375,
+    "cpu_percent": 0.06
+  },
+  {
+    "timestamp": "2026-12-07T07:41:28Z",
+    "clients": 4000,
+    "mem_current_mib": 132.3515625,
+    "mem_peak_mib": 255.109375,
+    "anon_mib": 91.234375,
+    "sock_mib": 0,
+    "slab_mib": 24.99834442138672,
+    "file_mib": 0,
+    "open_fds": 4285,
+    "rss_mib": 96.328125,
+    "cpu_percent": 0.01
+  },
+  {
+    "timestamp": "2026-12-07T07:42:00Z",
+    "clients": 0,
+    "mem_current_mib": 117.40625,
+    "mem_peak_mib": 255.109375,
+    "anon_mib": 91.109375,
+    "sock_mib": 0,
+    "slab_mib": 10.318771362304688,
+    "file_mib": 0,
+    "open_fds": 285,
+    "rss_mib": 96.23046875,
+    "cpu_percent": 0
+  }
+]

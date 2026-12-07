@@ -7,17 +7,73 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use rustls::pki_types::ServerName;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
+pub enum BackendStream {
+    Tls(TlsStream<TcpStream>),
+    #[cfg(feature = "backend-plaintext")]
+    Plain(TcpStream),
+}
+
+impl AsyncRead for BackendStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            BackendStream::Tls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            #[cfg(feature = "backend-plaintext")]
+            BackendStream::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for BackendStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            BackendStream::Tls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            #[cfg(feature = "backend-plaintext")]
+            BackendStream::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            BackendStream::Tls(s) => std::pin::Pin::new(s).poll_flush(cx),
+            #[cfg(feature = "backend-plaintext")]
+            BackendStream::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            BackendStream::Tls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            #[cfg(feature = "backend-plaintext")]
+            BackendStream::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
 pub struct BackendConn {
-    pub stream: TlsStream<TcpStream>,
+    pub stream: BackendStream,
     pub backend_pid: u32,
     pub backend_secret: u32,
     pub last_used: Instant,
@@ -43,6 +99,13 @@ pub struct PoolManager {
     idle: Mutex<HashMap<String, VecDeque<BackendConn>>>,
     tenant_sems: DashMap<String, Arc<Semaphore>>,
     pub cancel_map: DashMap<(u32, u32), CancelTarget>,
+    pub opens: AtomicU64,
+    pub open_us: AtomicU64,
+    pub hits: AtomicU64,
+    pub misses: AtomicU64,
+    pub evictions: AtomicU64,
+    #[cfg(feature = "backend-plaintext")]
+    pub disable_tls: bool,
 }
 
 impl PoolManager {
@@ -59,6 +122,15 @@ impl PoolManager {
             idle: Mutex::new(HashMap::with_capacity(1024)),
             tenant_sems: DashMap::with_capacity(1024),
             cancel_map: DashMap::with_capacity(1024),
+            opens: AtomicU64::new(0),
+            open_us: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+            #[cfg(feature = "backend-plaintext")]
+            disable_tls: std::env::var("AIR_BACKEND_TLS_DISABLE")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
         }
     }
 
@@ -78,7 +150,8 @@ impl PoolManager {
             let mut guard = self.idle.lock();
             if let Some(q) = guard.get_mut(&route.tenant_id) {
                 while let Some(conn) = q.pop_back() {
-                    if conn.last_used.elapsed() < Duration::from_secs(60) {
+                    if conn.last_used.elapsed() < Duration::from_secs(300) {
+                        self.hits.fetch_add(1, Ordering::Relaxed);
                         return Ok(conn);
                     } else {
                         self.total_backends.fetch_sub(1, Ordering::Relaxed);
@@ -87,6 +160,7 @@ impl PoolManager {
                 }
             }
         }
+        self.misses.fetch_add(1, Ordering::Relaxed);
 
         // 2. Evict oldest idle backend across all tenants if at aggregate cap
         if self.total_backends.load(Ordering::Relaxed) >= self.max_aggregate_backends {
@@ -105,14 +179,19 @@ impl PoolManager {
                 if let Some(q) = guard.get_mut(&k) {
                     if let Some(evicted) = q.pop_front() {
                         self.total_backends.fetch_sub(1, Ordering::Relaxed);
+                        self.evictions.fetch_add(1, Ordering::Relaxed);
                         drop(evicted);
                     }
                 }
             }
         }
 
-        // 3. Dial new TLS + SCRAM-SHA-256 backend connection
+        // 3. Dial new backend connection
+        let t0 = Instant::now();
         let conn = self.dial_backend(route).await?;
+        self.opens.fetch_add(1, Ordering::Relaxed);
+        self.open_us
+            .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
         self.total_backends.fetch_add(1, Ordering::Relaxed);
         Ok(conn)
     }
@@ -140,29 +219,46 @@ impl PoolManager {
             .map_err(|e| format!("backend tcp connect: {}", e))?;
         let _ = tcp.set_nodelay(true);
 
-        // PostgreSQL SSLRequest
-        let mut ssl_req = [0u8; 8];
-        ssl_req[..4].copy_from_slice(&8u32.to_be_bytes());
-        ssl_req[4..8].copy_from_slice(&SSL_REQUEST_CODE.to_be_bytes());
-        tcp.write_all(&ssl_req)
-            .await
-            .map_err(|e| format!("backend SSLRequest write: {}", e))?;
+        #[allow(unused_mut)]
+        let mut stream: BackendStream;
+        #[cfg(feature = "backend-plaintext")]
+        let skip_tls = self.disable_tls;
+        #[cfg(not(feature = "backend-plaintext"))]
+        let skip_tls = false;
 
-        let mut resp = [0u8; 1];
-        tcp.read_exact(&mut resp)
-            .await
-            .map_err(|e| format!("backend SSLRequest read: {}", e))?;
-        if resp[0] != b'S' {
-            return Err("backend refused TLS".into());
+        if skip_tls {
+            #[cfg(feature = "backend-plaintext")]
+            {
+                stream = BackendStream::Plain(tcp);
+            }
+            #[cfg(not(feature = "backend-plaintext"))]
+            unreachable!();
+        } else {
+            // PostgreSQL SSLRequest
+            let mut ssl_req = [0u8; 8];
+            ssl_req[..4].copy_from_slice(&8u32.to_be_bytes());
+            ssl_req[4..8].copy_from_slice(&SSL_REQUEST_CODE.to_be_bytes());
+            tcp.write_all(&ssl_req)
+                .await
+                .map_err(|e| format!("backend SSLRequest write: {}", e))?;
+
+            let mut resp = [0u8; 1];
+            tcp.read_exact(&mut resp)
+                .await
+                .map_err(|e| format!("backend SSLRequest read: {}", e))?;
+            if resp[0] != b'S' {
+                return Err("backend refused TLS".into());
+            }
+
+            let server_name = ServerName::try_from(route.host.clone())
+                .map_err(|_| format!("invalid backend server name {}", route.host))?;
+            let tls_s = self
+                .tls_connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(|e| format!("backend TLS handshake: {}", e))?;
+            stream = BackendStream::Tls(tls_s);
         }
-
-        let server_name = ServerName::try_from(route.host.clone())
-            .map_err(|_| format!("invalid backend server name {}", route.host))?;
-        let mut stream = self
-            .tls_connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| format!("backend TLS handshake: {}", e))?;
 
         // StartupMessage
         let startup = build_startup_message(&route.tenant_id, &route.tenant_id);

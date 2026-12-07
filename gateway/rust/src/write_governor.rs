@@ -70,6 +70,7 @@ pub struct WriteGovernor {
     pub total_enqueued: AtomicU64,
     pub total_rejected: AtomicU64,
     pub total_timeouts: AtomicU64,
+    pub total_wait_us: AtomicU64,
 }
 
 pub struct WritePermit {
@@ -109,6 +110,7 @@ impl WriteGovernor {
             total_enqueued: AtomicU64::new(0),
             total_rejected: AtomicU64::new(0),
             total_timeouts: AtomicU64::new(0),
+            total_wait_us: AtomicU64::new(0),
         })
     }
 
@@ -175,12 +177,17 @@ impl WriteGovernor {
             rx
         };
 
+        let wait_start = std::time::Instant::now();
         match tokio::time::timeout(self.queue_timeout, rx).await {
-            Ok(Ok(Ok(()))) => Ok(Some(WritePermit {
-                gov: self.clone(),
-                tenant_id: tid.to_string(),
-                released: false,
-            })),
+            Ok(Ok(Ok(()))) => {
+                self.total_wait_us
+                    .fetch_add(wait_start.elapsed().as_micros() as u64, Ordering::Relaxed);
+                Ok(Some(WritePermit {
+                    gov: self.clone(),
+                    tenant_id: tid.to_string(),
+                    released: false,
+                }))
+            }
             Ok(Ok(Err(e))) => Err(e),
             _ => {
                 self.total_timeouts.fetch_add(1, Ordering::Relaxed);

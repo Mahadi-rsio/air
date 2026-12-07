@@ -43,6 +43,9 @@ type BenchConfig struct {
 	Hold          time.Duration
 	Plateaus      string
 	ReadRatio     float64
+	PreQuery      string
+	RampDown      bool
+	DhatDump      bool
 	OutJSON       string
 }
 
@@ -101,6 +104,9 @@ func main() {
 	flag.DurationVar(&cfg.Hold, "hold", 30*time.Second, "Hold duration per plateau")
 	flag.StringVar(&cfg.Plateaus, "plateaus", "1000,4000,8000,10000", "Comma-separated idle plateaus")
 	flag.Float64Var(&cfg.ReadRatio, "read-ratio", 0.5, "Fraction of read queries in mixed workload")
+	flag.StringVar(&cfg.PreQuery, "pre-query", "none", "Pre-idle query per conn: none | small_large")
+	flag.BoolVar(&cfg.RampDown, "ramp-down", false, "Ramp down 10k->4k->0 and wait 30s to measure hysteresis")
+	flag.BoolVar(&cfg.DhatDump, "dhat-dump", false, "POST /internal/dhat-dump at top plateau before disconnect")
 	flag.StringVar(&cfg.OutJSON, "out", "", "Optional JSON output path")
 	flag.Parse()
 
@@ -469,6 +475,14 @@ func runIdleCapacity(cfg BenchConfig) {
 						authFailures.Add(1)
 						return
 					}
+					if cfg.PreQuery == "small_large" {
+						var one int
+						var big string
+						qctx, qcancel := context.WithTimeout(ctx, 5*time.Second)
+						_ = c.QueryRow(qctx, "SELECT 1").Scan(&one)
+						_ = c.QueryRow(qctx, "SELECT repeat('x', 32768)").Scan(&big)
+						qcancel()
+					}
 					mu.Lock()
 					conns = append(conns, c)
 					mu.Unlock()
@@ -518,9 +532,9 @@ func runIdleCapacity(cfg BenchConfig) {
 		if established > 0 {
 			incKB = ((s.MemCurrentMiB - baseline.MemCurrentMiB) * 1024.0) / float64(established)
 		}
-		fmt.Printf("[IDLE] Plateau target=%d established=%d auth_fail=%d probe_ok=%d probe_fail=%d | mem=%.2f MiB peak=%.2f MiB (%.2f KiB/client) anon=%.2f sock=%.2f slab=%.2f fds=%d cpu=%.1f%%\n",
+		fmt.Printf("[IDLE] Plateau target=%d established=%d auth_fail=%d probe_ok=%d probe_fail=%d | mem=%.2f MiB peak=%.2f MiB (%.2f KiB/client) anon=%.2f sock=%.2f slab=%.2f fds=%d rss=%.2f cpu=%.1f%%\n",
 			target, established, authFailures.Load(), probeSuccess.Load(), probeFail.Load(),
-			s.MemCurrentMiB, s.MemPeakMiB, incKB, s.AnonMiB, s.SockMiB, s.SlabMiB, s.OpenFDs, s.CPUPercent)
+			s.MemCurrentMiB, s.MemPeakMiB, incKB, s.AnonMiB, s.SockMiB, s.SlabMiB, s.OpenFDs, s.RSSMiB, s.CPUPercent)
 
 		if established < int(float64(target)*0.95) {
 			fmt.Printf("[IDLE] Stopping ramp: established %d < 95%% of target %d\n", established, target)
@@ -528,11 +542,43 @@ func runIdleCapacity(cfg BenchConfig) {
 		}
 	}
 
+	if cfg.DhatDump && cfg.ContainerName != "" {
+		fmt.Printf("[DHAT] Triggering /internal/dhat-dump while %d clients are connected...\n", len(conns))
+		out, err := exec.Command("docker", "exec", cfg.ContainerName, "wget", "-qO-", "--post-data=", "http://127.0.0.1:8081/internal/dhat-dump").CombinedOutput()
+		fmt.Printf("[DHAT] response: %s (err=%v)\n", strings.TrimSpace(string(out)), err)
+	}
+
+	if cfg.RampDown && len(conns) > 4000 {
+		fmt.Printf("[IDLE] Ramping down from %d to 4000...\n", len(conns))
+		mu.Lock()
+		toClose := conns[4000:]
+		conns = conns[:4000]
+		mu.Unlock()
+		for _, c := range toClose {
+			_ = c.Close(ctx)
+		}
+		time.Sleep(15 * time.Second)
+		s := sampleContainer(cfg.ContainerName, len(conns))
+		samples = append(samples, s)
+		fmt.Printf("[IDLE] RampDown=4000 | mem=%.2f MiB peak=%.2f MiB anon=%.2f sock=%.2f slab=%.2f fds=%d rss=%.2f\n",
+			s.MemCurrentMiB, s.MemPeakMiB, s.AnonMiB, s.SockMiB, s.SlabMiB, s.OpenFDs, s.RSSMiB)
+	}
+
 	mu.Lock()
 	for _, c := range conns {
 		_ = c.Close(ctx)
 	}
+	conns = nil
 	mu.Unlock()
+
+	if cfg.RampDown {
+		fmt.Printf("[IDLE] Ramped down to 0; waiting 30s to measure allocator hysteresis...\n")
+		time.Sleep(30 * time.Second)
+		s := sampleContainer(cfg.ContainerName, 0)
+		samples = append(samples, s)
+		fmt.Printf("[IDLE] RampDown=0 (+30s) | mem=%.2f MiB peak=%.2f MiB anon=%.2f sock=%.2f slab=%.2f fds=%d rss=%.2f\n",
+			s.MemCurrentMiB, s.MemPeakMiB, s.AnonMiB, s.SockMiB, s.SlabMiB, s.OpenFDs, s.RSSMiB)
+	}
 
 	if cfg.OutJSON != "" {
 		b, _ := json.MarshalIndent(samples, "", "  ")

@@ -1,5 +1,6 @@
 mod admin_grpc;
 mod admin_http;
+mod compact;
 mod config;
 mod control;
 mod metering;
@@ -8,10 +9,12 @@ mod pool;
 mod ratelimit;
 mod scram;
 mod sql_router;
+mod unbuffered_tls;
 mod write_governor;
 
 use admin_grpc::{serve_admin_grpc, GatewayAdminImpl};
 use admin_http::{spawn_admin_http, AdminHttpDeps, GatewayMetrics};
+use compact::TenantInterner;
 use config::GatewayConfig;
 use control::{ControlClient, PageserverClient, ReadEngineClient};
 use dashmap::DashMap;
@@ -39,14 +42,23 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+use unbuffered_tls::BufferPool;
 use write_governor::{BufferBudget, WriteGovernor};
 
+#[cfg(feature = "dhat-heap")]
+#[global_allocator]
+static ALLOC: dhat::Alloc = dhat::Alloc;
+
+#[cfg(not(feature = "dhat-heap"))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 struct GatewayState {
     cfg: GatewayConfig,
+    tls_server_cfg: Arc<ServerConfig>,
     tls_acceptor: TlsAcceptor,
+    io_buf_pool: Arc<BufferPool>,
+    interner: TenantInterner,
     control: ControlClient,
     read_engine: Option<ReadEngineClient>,
     pool: Arc<PoolManager>,
@@ -105,6 +117,13 @@ fn extract_tenant<'a>(sni: &'a str, params: &'a HashMap<String, String>) -> Opti
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "dhat-heap")]
+    let dhat_profiler = Arc::new(parking_lot::Mutex::new(Some(
+        dhat::Profiler::builder()
+            .file_name("/tmp/dhat-heap.json")
+            .build(),
+    )));
+
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cfg = GatewayConfig::from_env().map_err(|e| format!("invalid config: {}", e))?;
 
@@ -116,7 +135,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_single_cert(certs, key)?;
     server_cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     server_cfg.max_fragment_size = Some(4096);
-    let tls_acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+    let tls_server_cfg = Arc::new(server_cfg);
+    let tls_acceptor = TlsAcceptor::from(tls_server_cfg.clone());
+
+    let io_pool_size: usize = std::env::var("AIR_IO_BUF_POOL_SIZE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
+    let io_buf_pool = BufferPool::new(io_pool_size);
 
     // Backend TLS config (verify-full against CA)
     let mut root_store = RootCertStore::empty();
@@ -231,6 +257,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         metering: metering.clone(),
         read_engine: read_engine.clone(),
         pageserver: pageserver.clone(),
+        io_buf_pool: Some(io_buf_pool.clone()),
+        #[cfg(feature = "dhat-heap")]
+        dhat_profiler: dhat_profiler.clone(),
     });
     spawn_admin_http(cfg.admin_addr.clone(), admin_deps.clone(), false);
     if !cfg.private_http_addr.is_empty() {
@@ -262,7 +291,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Idle backend reaper (30s)
     let pool_reap = pool.clone();
     let idle_ttl = cfg.pool_idle_timeout_sec;
     tokio::spawn(async move {
@@ -280,7 +308,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cfg.pre_auth_max_tracked_ips,
         ),
         cfg,
+        tls_server_cfg,
         tls_acceptor,
+        io_buf_pool,
+        interner: TenantInterner::new(),
         control,
         read_engine,
         pool,
@@ -295,34 +326,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         next_gw_pid: AtomicU32::new(1000),
     });
 
+    // Print exact Rust struct/future sizes for Task 1.5 [A] measurements
+    eprintln!(
+        "[air-rust-gateway] sizes: ServerConnection={} B, UnbufferedServerConnection={} B, TlsStream={} B, UnbufferedTlsConn={} B, ClientGuard={} B, CompactClientGuard={} B",
+        std::mem::size_of::<rustls::ServerConnection>(),
+        std::mem::size_of::<rustls::server::UnbufferedServerConnection>(),
+        std::mem::size_of::<tokio_rustls::server::TlsStream<TcpStream>>(),
+        std::mem::size_of::<unbuffered_tls::UnbufferedTlsConn>(),
+        std::mem::size_of::<ClientGuard>(),
+        std::mem::size_of::<CompactClientGuard>(),
+    );
+
     let listener = TcpListener::bind(&state.cfg.gateway_addr).await?;
     eprintln!(
-        "[air-rust-gateway] listening on {} (max_clients={}, max_agg_backends={}, write_gov={}, read_engine={}:{})",
+        "[air-rust-gateway] listening on {} (max_clients={}, max_agg_backends={}, unbuffered={}, compact={}, small_buf={}, no_sockbuf_cap={}, io_pool={})",
         state.cfg.gateway_addr,
         state.cfg.max_client_conns,
         state.cfg.max_aggregate_backends,
-        state.cfg.write_governor_enabled,
-        state.cfg.read_engine_host,
-        state.cfg.read_engine_port
+        cfg!(feature = "unbuffered-tls"),
+        cfg!(feature = "compact-idle"),
+        cfg!(feature = "small-rustls-buf"),
+        cfg!(feature = "no-sockbuf-cap"),
+        io_pool_size,
     );
 
     let shutdown_state = state.clone();
+    #[cfg(feature = "dhat-heap")]
+    let dhat_sig = dhat_profiler.clone();
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
         shutdown_state.metrics.cordoned.store(true, Ordering::Relaxed);
         shutdown_state.metrics.shutting_down.store(true, Ordering::Relaxed);
+        #[cfg(feature = "dhat-heap")]
+        {
+            let _ = dhat_sig.lock().take();
+        }
         std::process::exit(0);
     });
 
+    let mut printed_fut_size = false;
     loop {
         let (tcp, peer) = match listener.accept().await {
             Ok(v) => v,
             Err(_) => continue,
         };
         let _ = tcp.set_nodelay(true);
-        let sock_ref = socket2::SockRef::from(&tcp);
-        let _ = sock_ref.set_recv_buffer_size(8192);
-        let _ = sock_ref.set_send_buffer_size(8192);
+        #[cfg(not(feature = "no-sockbuf-cap"))]
+        {
+            let sock_ref = socket2::SockRef::from(&tcp);
+            let _ = sock_ref.set_recv_buffer_size(8192);
+            let _ = sock_ref.set_send_buffer_size(8192);
+        }
 
         if !state.pre_auth_limiter.allow(peer.ip()) {
             state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
@@ -357,9 +411,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let st = state.clone();
-        tokio::spawn(async move {
-            handle_client(tcp, st).await;
-        });
+        #[cfg(feature = "unbuffered-tls")]
+        {
+            let fut = handle_client_unbuffered(tcp, st);
+            if !printed_fut_size {
+                eprintln!(
+                    "[air-rust-gateway] size_of_val(handle_client_unbuffered) = {} B",
+                    std::mem::size_of_val(&fut)
+                );
+                printed_fut_size = true;
+            }
+            tokio::spawn(fut);
+        }
+        #[cfg(all(not(feature = "unbuffered-tls"), feature = "compact-idle"))]
+        {
+            let fut = handle_client_compact(tcp, st);
+            if !printed_fut_size {
+                eprintln!(
+                    "[air-rust-gateway] size_of_val(handle_client_compact) = {} B",
+                    std::mem::size_of_val(&fut)
+                );
+                printed_fut_size = true;
+            }
+            tokio::spawn(fut);
+        }
+        #[cfg(all(not(feature = "unbuffered-tls"), not(feature = "compact-idle")))]
+        {
+            let fut = handle_client(tcp, st);
+            if !printed_fut_size {
+                eprintln!(
+                    "[air-rust-gateway] size_of_val(handle_client) = {} B",
+                    std::mem::size_of_val(&fut)
+                );
+                printed_fut_size = true;
+            }
+            tokio::spawn(fut);
+        }
     }
 }
 
@@ -384,6 +471,35 @@ impl Drop for ClientGuard {
     }
 }
 
+#[allow(dead_code)]
+struct CompactClientGuard {
+    state: Arc<GatewayState>,
+    tenant_id: u32,
+    registered: bool,
+}
+
+impl Drop for CompactClientGuard {
+    fn drop(&mut self) {
+        self.state
+            .metrics
+            .active_clients
+            .fetch_sub(1, Ordering::Relaxed);
+        if self.registered {
+            let tid = self.state.interner.resolve(self.tenant_id);
+            if let Some(mut v) = self.state.tenant_clients.get_mut(tid.as_ref()) {
+                if *v > 0 {
+                    *v -= 1;
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// DEFAULT PRODUCTION PATH (tokio-rustls buffered ServerConnection)
+// ============================================================================
+
+#[allow(dead_code)]
 async fn handle_client(mut tcp: TcpStream, state: Arc<GatewayState>) {
     let mut guard = ClientGuard {
         state: state.clone(),
@@ -441,19 +557,17 @@ async fn handle_client(mut tcp: TcpStream, state: Arc<GatewayState>) {
             return;
         }
         let permit = state.tls_handshake_sem.acquire().await.ok();
-        let tls_res =
-            tokio::time::timeout(auth_timeout, state.tls_acceptor.accept(tcp)).await;
+        let tls_res = tokio::time::timeout(auth_timeout, state.tls_acceptor.accept(tcp)).await;
         drop(permit);
         let Ok(Ok(mut tls)) = tls_res else {
             state.metrics.protocol_errors.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let sni_host = tls
-            .get_ref()
-            .1
-            .server_name()
-            .unwrap_or("")
-            .to_string();
+        #[cfg(feature = "small-rustls-buf")]
+        {
+            tls.get_mut().1.set_buffer_limit(Some(4096));
+        }
+        let sni_host = tls.get_ref().1.server_name().unwrap_or("").to_string();
 
         if tokio::time::timeout(auth_timeout, tls.read_exact(&mut hdr))
             .await
@@ -498,6 +612,839 @@ async fn handle_client(mut tcp: TcpStream, state: Arc<GatewayState>) {
     }
 }
 
+// ============================================================================
+// COMPACT-IDLE PATH (split Box::pin handshake, u32 interned tenant, no per-conn timeout)
+// ============================================================================
+
+#[cfg(all(not(feature = "unbuffered-tls"), feature = "compact-idle"))]
+async fn handle_client_compact(tcp: TcpStream, state: Arc<GatewayState>) {
+    let mut guard = CompactClientGuard {
+        state: state.clone(),
+        tenant_id: 0,
+        registered: false,
+    };
+    let res = Box::pin(handshake_buffered_compact(tcp, &state, &mut guard)).await;
+    let Some((tls, tenant_id, gw_pid, gw_secret)) = res else {
+        return;
+    };
+    // Handshake future (ScramServer, params HashMap, sni_host) is now completely dropped!
+    idle_loop_buffered_compact(tls, tenant_id, gw_pid, gw_secret, state).await;
+}
+
+#[cfg(all(not(feature = "unbuffered-tls"), feature = "compact-idle"))]
+async fn handshake_buffered_compact(
+    mut tcp: TcpStream,
+    state: &Arc<GatewayState>,
+    guard: &mut CompactClientGuard,
+) -> Option<(tokio_rustls::server::TlsStream<TcpStream>, u32, u32, u32)> {
+    let auth_timeout = Duration::from_millis(state.cfg.auth_timeout_ms.max(1000));
+    let mut hdr = [0u8; 8];
+    tokio::time::timeout(auth_timeout, tcp.read_exact(&mut hdr))
+        .await
+        .ok()?
+        .ok()?;
+    let mut msg_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    let mut code = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+
+    if msg_len == 8 && code == GSSENC_REQUEST_CODE {
+        tcp.write_all(b"N").await.ok()?;
+        tokio::time::timeout(auth_timeout, tcp.read_exact(&mut hdr))
+            .await
+            .ok()?
+            .ok()?;
+        msg_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        code = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    }
+    if msg_len == 16 && code == CANCEL_REQUEST_CODE {
+        let mut cb = [0u8; 8];
+        if tcp.read_exact(&mut cb).await.is_ok() {
+            state
+                .pool
+                .send_cancel(
+                    u32::from_be_bytes([cb[0], cb[1], cb[2], cb[3]]),
+                    u32::from_be_bytes([cb[4], cb[5], cb[6], cb[7]]),
+                )
+                .await;
+        }
+        return None;
+    }
+    if !(msg_len == 8 && code == SSL_REQUEST_CODE) {
+        let _ = tcp
+            .write_all(&build_error_response(
+                "FATAL",
+                "28000",
+                "SSL/TLS connection is required",
+            ))
+            .await;
+        return None;
+    }
+    tcp.write_all(b"S").await.ok()?;
+    let permit = state.tls_handshake_sem.acquire().await.ok();
+    let tls_res = tokio::time::timeout(auth_timeout, state.tls_acceptor.accept(tcp)).await;
+    drop(permit);
+    let mut tls = tls_res.ok()?.ok()?;
+    #[cfg(feature = "small-rustls-buf")]
+    {
+        tls.get_mut().1.set_buffer_limit(Some(4096));
+    }
+    let sni_host = tls.get_ref().1.server_name().unwrap_or("").to_string();
+    tokio::time::timeout(auth_timeout, tls.read_exact(&mut hdr))
+        .await
+        .ok()?
+        .ok()?;
+    msg_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    code = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if msg_len == 16 && code == CANCEL_REQUEST_CODE {
+        let mut cb = [0u8; 8];
+        if tls.read_exact(&mut cb).await.is_ok() {
+            state
+                .pool
+                .send_cancel(
+                    u32::from_be_bytes([cb[0], cb[1], cb[2], cb[3]]),
+                    u32::from_be_bytes([cb[4], cb[5], cb[6], cb[7]]),
+                )
+                .await;
+        }
+        return None;
+    }
+    if code != PG_PROTOCOL_V3 || !(8..=MAX_STARTUP_BYTES).contains(&msg_len) {
+        return None;
+    }
+    let mut body = vec![0u8; msg_len - 8];
+    if !body.is_empty() {
+        tls.read_exact(&mut body).await.ok()?;
+    }
+    let params = parse_startup_params(&body);
+    drop(body);
+    let db = extract_tenant(&sni_host, &params)?.to_string();
+    if !validate_tenant_id(&db) {
+        return None;
+    }
+    let user = params.get("user").map(|s| s.trim()).unwrap_or("");
+    if user.is_empty() || user.eq_ignore_ascii_case("postgres") || (user != db && user != "app_user")
+    {
+        let _ = tls
+            .write_all(&build_error_response(
+                "FATAL",
+                "28000",
+                "user is not permitted through tenant gateway",
+            ))
+            .await;
+        return None;
+    }
+    if state.cfg.strict_sni_binding && !sni_host.is_empty() {
+        if let Some(sni_t) = parse_sni_tenant(&sni_host) {
+            if sni_t != db {
+                let _ = tls
+                    .write_all(&build_error_response("FATAL", "28000", "SNI mismatch"))
+                    .await;
+                return None;
+            }
+        }
+    }
+    drop(sni_host);
+    drop(params);
+
+    let tid_u32 = state.interner.intern(&db);
+    {
+        let mut entry = state.tenant_clients.entry(db.clone()).or_insert(0);
+        if *entry >= state.cfg.max_tenant_client_conns {
+            let _ = tls
+                .write_all(&build_error_response("FATAL", "53300", "too many connections"))
+                .await;
+            return None;
+        }
+        *entry += 1;
+        guard.tenant_id = tid_u32;
+        guard.registered = true;
+    }
+
+    let route = state.control.resolve_and_wake(&db).await.ok()?;
+    tls.write_all(&build_auth_sasl()).await.ok()?;
+    let (mtype, sasl_init) = read_pg_packet(&mut tls).await.ok()?;
+    if mtype != b'p' {
+        return None;
+    }
+    let nul = sasl_init.iter().position(|&b| b == 0)?;
+    if std::str::from_utf8(&sasl_init[..nul]).unwrap_or("") != "SCRAM-SHA-256"
+        || nul + 5 > sasl_init.len()
+    {
+        return None;
+    }
+    let init_len = u32::from_be_bytes([
+        sasl_init[nul + 1],
+        sasl_init[nul + 2],
+        sasl_init[nul + 3],
+        sasl_init[nul + 4],
+    ]) as usize;
+    let client_first = std::str::from_utf8(sasl_init.get(nul + 5..nul + 5 + init_len)?).ok()?;
+    let scram = ScramServer::start(client_first, &route.app_password).ok()?;
+    tls.write_all(&build_auth_sasl_continue(&scram.server_first))
+        .await
+        .ok()?;
+    let (mtype, sasl_resp) = read_pg_packet(&mut tls).await.ok()?;
+    if mtype != b'p' {
+        return None;
+    }
+    let server_final = scram
+        .verify_final(std::str::from_utf8(&sasl_resp).unwrap_or(""))
+        .ok()?;
+
+    let gw_pid = state.next_gw_pid.fetch_add(1, Ordering::Relaxed);
+    let mut sb = [0u8; 4];
+    getrandom::getrandom(&mut sb).unwrap_or(());
+    let gw_secret = u32::from_be_bytes(sb);
+
+    let mut greeting = Vec::with_capacity(256);
+    greeting.extend_from_slice(&build_auth_sasl_final(&server_final));
+    greeting.extend_from_slice(&build_auth_ok());
+    greeting.extend_from_slice(&build_param_status("server_version", "17.0"));
+    greeting.extend_from_slice(&build_param_status("client_encoding", "UTF8"));
+    greeting.extend_from_slice(&build_param_status("DateStyle", "ISO, MDY"));
+    greeting.extend_from_slice(&build_backend_key_data(gw_pid, gw_secret));
+    greeting.extend_from_slice(&build_ready_for_query(b'I'));
+    tls.write_all(&greeting).await.ok()?;
+    Some((tls, tid_u32, gw_pid, gw_secret))
+}
+
+#[cfg(all(not(feature = "unbuffered-tls"), feature = "compact-idle"))]
+async fn idle_loop_buffered_compact(
+    mut client: tokio_rustls::server::TlsStream<TcpStream>,
+    tenant_id: u32,
+    gw_pid: u32,
+    gw_secret: u32,
+    state: Arc<GatewayState>,
+) {
+    let mut attached: Option<BackendConn> = None;
+    let mut attached_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
+    let mut prepared_stmts: Option<HashMap<String, Vec<u8>>> = None;
+
+    loop {
+        let Ok((mtype, mbody)) = read_pg_packet(&mut client).await else {
+            if let Some(b) = attached.take() {
+                state.pool.cancel_map.remove(&(gw_pid, gw_secret));
+                state.pool.release(b, true);
+            }
+            return;
+        };
+        if mtype == b'X' {
+            if let Some(b) = attached.take() {
+                state.pool.cancel_map.remove(&(gw_pid, gw_secret));
+                state.pool.release(b, true);
+            }
+            return;
+        }
+        let db = state.interner.resolve(tenant_id);
+        if attached.is_none() {
+            let Ok(cur_route) = state.control.resolve_and_wake(&db).await else {
+                let _ = client
+                    .write_all(&build_error_response("FATAL", "57P01", "tenant unavailable"))
+                    .await;
+                return;
+            };
+            let sem = state.pool.tenant_semaphore(&db);
+            let Ok(permit) = sem.acquire_owned().await else {
+                return;
+            };
+            let b = match state.write_gov.acquire(&db).await {
+                Ok(_wg) => match state.pool.acquire(&cur_route).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = client
+                            .write_all(&build_error_response("ERROR", "08006", &e))
+                            .await;
+                        let _ = client.write_all(&build_ready_for_query(b'I')).await;
+                        continue;
+                    }
+                },
+                Err(e) => {
+                    let _ = client
+                        .write_all(&build_error_response("ERROR", "53300", &e))
+                        .await;
+                    let _ = client.write_all(&build_ready_for_query(b'I')).await;
+                    continue;
+                }
+            };
+            state.pool.cancel_map.insert(
+                (gw_pid, gw_secret),
+                CancelTarget {
+                    host: b.host.clone(),
+                    port: b.port,
+                    backend_pid: b.backend_pid,
+                    backend_secret: b.backend_secret,
+                },
+            );
+            attached = Some(b);
+            attached_permit = Some(permit);
+        }
+        let Some(b) = attached.as_mut() else {
+            continue;
+        };
+        let skip = handle_prepared_sync(&mut client, b, &mut prepared_stmts, mtype, &mbody).await;
+        if !skip && write_pg_packet(&mut b.stream, mtype, &mbody).await.is_err() {
+            let bad = attached.take().unwrap();
+            state.pool.cancel_map.remove(&(gw_pid, gw_secret));
+            state.pool.release(bad, true);
+            attached_permit.take();
+            continue;
+        }
+        if mtype == b'Q' || mtype == b'S' || mtype == b'H' {
+            let _ = b.stream.flush().await;
+            let mut tx_status = b'I';
+            let mut backend_err = false;
+            loop {
+                match read_pg_packet(&mut b.stream).await {
+                    Ok((bm, bbody)) => {
+                        if write_pg_packet(&mut client, bm, &bbody).await.is_err() {
+                            backend_err = true;
+                            break;
+                        }
+                        if bm == b'Z' {
+                            if !bbody.is_empty() {
+                                tx_status = bbody[0];
+                            }
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        backend_err = true;
+                        break;
+                    }
+                }
+            }
+            let _ = client.flush().await;
+            if backend_err {
+                let bad = attached.take().unwrap();
+                state.pool.cancel_map.remove(&(gw_pid, gw_secret));
+                state.pool.release(bad, true);
+                attached_permit.take();
+                return;
+            }
+            if tx_status == b'I' {
+                let clean = attached.take().unwrap();
+                state.pool.cancel_map.remove(&(gw_pid, gw_secret));
+                state.pool.release(clean, false);
+                attached_permit.take();
+            }
+        }
+    }
+}
+
+// ============================================================================
+// UNBUFFERED-TLS PATH (zero idle I/O buffers via UnbufferedServerConnection + BufferPool)
+// ============================================================================
+
+#[cfg(feature = "unbuffered-tls")]
+async fn handle_client_unbuffered(tcp: TcpStream, state: Arc<GatewayState>) {
+    let mut guard = CompactClientGuard {
+        state: state.clone(),
+        tenant_id: 0,
+        registered: false,
+    };
+    let res = Box::pin(handshake_unbuffered(tcp, &state, &mut guard)).await;
+    let Some((tls, tenant_id, gw_pid, gw_secret)) = res else {
+        return;
+    };
+    idle_loop_unbuffered(tls, tenant_id, gw_pid, gw_secret, state).await;
+}
+
+#[cfg(feature = "unbuffered-tls")]
+async fn handshake_unbuffered(
+    mut tcp: TcpStream,
+    state: &Arc<GatewayState>,
+    guard: &mut CompactClientGuard,
+) -> Option<(unbuffered_tls::UnbufferedTlsConn, u32, u32, u32)> {
+    let auth_timeout = Duration::from_millis(state.cfg.auth_timeout_ms.max(1000));
+    let mut hdr = [0u8; 8];
+    tokio::time::timeout(auth_timeout, tcp.read_exact(&mut hdr))
+        .await
+        .ok()?
+        .ok()?;
+    let mut msg_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    let mut code = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+
+    if msg_len == 8 && code == GSSENC_REQUEST_CODE {
+        tcp.write_all(b"N").await.ok()?;
+        tokio::time::timeout(auth_timeout, tcp.read_exact(&mut hdr))
+            .await
+            .ok()?
+            .ok()?;
+        msg_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        code = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    }
+    if msg_len == 16 && code == CANCEL_REQUEST_CODE {
+        let mut cb = [0u8; 8];
+        if tcp.read_exact(&mut cb).await.is_ok() {
+            state
+                .pool
+                .send_cancel(
+                    u32::from_be_bytes([cb[0], cb[1], cb[2], cb[3]]),
+                    u32::from_be_bytes([cb[4], cb[5], cb[6], cb[7]]),
+                )
+                .await;
+        }
+        return None;
+    }
+    if !(msg_len == 8 && code == SSL_REQUEST_CODE) {
+        state.metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
+        let _ = tcp
+            .write_all(&build_error_response(
+                "FATAL",
+                "28000",
+                "SSL/TLS connection is required",
+            ))
+            .await;
+        return None;
+    }
+    tcp.write_all(b"S").await.ok()?;
+
+    let permit = state.tls_handshake_sem.acquire().await.ok();
+    let tls_res = tokio::time::timeout(
+        auth_timeout,
+        unbuffered_tls::UnbufferedTlsConn::accept(
+            tcp,
+            state.tls_server_cfg.clone(),
+            &state.io_buf_pool,
+        ),
+    )
+    .await;
+    drop(permit);
+    let (mut tls, sni_host) = tls_res.ok()?.ok()?;
+
+    tokio::time::timeout(auth_timeout, tls.read_exact(&mut hdr, &state.io_buf_pool))
+        .await
+        .ok()?
+        .ok()?;
+    msg_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    code = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if msg_len == 16 && code == CANCEL_REQUEST_CODE {
+        let mut cb = [0u8; 8];
+        if tls.read_exact(&mut cb, &state.io_buf_pool).await.is_ok() {
+            state
+                .pool
+                .send_cancel(
+                    u32::from_be_bytes([cb[0], cb[1], cb[2], cb[3]]),
+                    u32::from_be_bytes([cb[4], cb[5], cb[6], cb[7]]),
+                )
+                .await;
+        }
+        return None;
+    }
+    if code != PG_PROTOCOL_V3 || !(8..=MAX_STARTUP_BYTES).contains(&msg_len) {
+        return None;
+    }
+    let mut body = vec![0u8; msg_len - 8];
+    if !body.is_empty() {
+        tls.read_exact(&mut body, &state.io_buf_pool).await.ok()?;
+    }
+    let params = parse_startup_params(&body);
+    drop(body);
+    let db = extract_tenant(&sni_host, &params)?.to_string();
+    if !validate_tenant_id(&db) {
+        return None;
+    }
+    let user = params.get("user").map(|s| s.trim()).unwrap_or("");
+    if user.is_empty() || user.eq_ignore_ascii_case("postgres") || (user != db && user != "app_user")
+    {
+        state.metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
+        let _ = tls
+            .write_all(
+                &build_error_response(
+                    "FATAL",
+                    "28000",
+                    "user is not permitted through tenant gateway",
+                ),
+                &state.io_buf_pool,
+            )
+            .await;
+        return None;
+    }
+    if state.cfg.strict_sni_binding && !sni_host.is_empty() {
+        if let Some(sni_t) = parse_sni_tenant(&sni_host) {
+            if sni_t != db {
+                state.metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
+                let _ = tls
+                    .write_all(
+                        &build_error_response("FATAL", "28000", "SNI mismatch"),
+                        &state.io_buf_pool,
+                    )
+                    .await;
+                return None;
+            }
+        }
+    }
+    drop(sni_host);
+    drop(params);
+
+    let tid_u32 = state.interner.intern(&db);
+    {
+        let mut entry = state.tenant_clients.entry(db.clone()).or_insert(0);
+        if *entry >= state.cfg.max_tenant_client_conns {
+            let _ = tls
+                .write_all(
+                    &build_error_response("FATAL", "53300", "too many connections"),
+                    &state.io_buf_pool,
+                )
+                .await;
+            return None;
+        }
+        *entry += 1;
+        guard.tenant_id = tid_u32;
+        guard.registered = true;
+    }
+
+    let route = match state.control.resolve_and_wake(&db).await {
+        Ok(r) => r,
+        Err(_) => {
+            state.metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
+            let _ = tls
+                .write_all(
+                    &build_error_response("FATAL", "28000", "authentication failed"),
+                    &state.io_buf_pool,
+                )
+                .await;
+            return None;
+        }
+    };
+
+    tls.write_all(&build_auth_sasl(), &state.io_buf_pool)
+        .await
+        .ok()?;
+    let (mtype, sasl_init) = tls.read_pg_packet(&state.io_buf_pool).await.ok()?;
+    if mtype != b'p' {
+        return None;
+    }
+    let nul = sasl_init.iter().position(|&b| b == 0)?;
+    if std::str::from_utf8(&sasl_init[..nul]).unwrap_or("") != "SCRAM-SHA-256"
+        || nul + 5 > sasl_init.len()
+    {
+        return None;
+    }
+    let init_len = u32::from_be_bytes([
+        sasl_init[nul + 1],
+        sasl_init[nul + 2],
+        sasl_init[nul + 3],
+        sasl_init[nul + 4],
+    ]) as usize;
+    let client_first = std::str::from_utf8(sasl_init.get(nul + 5..nul + 5 + init_len)?).ok()?;
+    let scram = ScramServer::start(client_first, &route.app_password).ok()?;
+    tls.write_all(
+        &build_auth_sasl_continue(&scram.server_first),
+        &state.io_buf_pool,
+    )
+    .await
+    .ok()?;
+    let (mtype, sasl_resp) = tls.read_pg_packet(&state.io_buf_pool).await.ok()?;
+    if mtype != b'p' {
+        return None;
+    }
+    let Ok(server_final) = scram.verify_final(std::str::from_utf8(&sasl_resp).unwrap_or("")) else {
+        state.metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
+        let _ = tls
+            .write_all(
+                &build_error_response("FATAL", "28P01", "password authentication failed"),
+                &state.io_buf_pool,
+            )
+            .await;
+        return None;
+    };
+
+    let gw_pid = state.next_gw_pid.fetch_add(1, Ordering::Relaxed);
+    let mut sb = [0u8; 4];
+    getrandom::getrandom(&mut sb).unwrap_or(());
+    let gw_secret = u32::from_be_bytes(sb);
+
+    let mut greeting = Vec::with_capacity(256);
+    greeting.extend_from_slice(&build_auth_sasl_final(&server_final));
+    greeting.extend_from_slice(&build_auth_ok());
+    greeting.extend_from_slice(&build_param_status("server_version", "17.0"));
+    greeting.extend_from_slice(&build_param_status("client_encoding", "UTF8"));
+    greeting.extend_from_slice(&build_param_status("DateStyle", "ISO, MDY"));
+    greeting.extend_from_slice(&build_backend_key_data(gw_pid, gw_secret));
+    greeting.extend_from_slice(&build_ready_for_query(b'I'));
+    tls.write_all(&greeting, &state.io_buf_pool).await.ok()?;
+    Some((tls, tid_u32, gw_pid, gw_secret))
+}
+
+#[cfg(feature = "unbuffered-tls")]
+async fn idle_loop_unbuffered(
+    mut client: unbuffered_tls::UnbufferedTlsConn,
+    tenant_id: u32,
+    gw_pid: u32,
+    gw_secret: u32,
+    state: Arc<GatewayState>,
+) {
+    let mut attached: Option<BackendConn> = None;
+    let mut attached_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
+    let mut prepared_stmts: Option<HashMap<String, Vec<u8>>> = None;
+
+    loop {
+        let Ok((mtype, mbody)) = client.read_pg_packet(&state.io_buf_pool).await else {
+            if let Some(b) = attached.take() {
+                state.pool.cancel_map.remove(&(gw_pid, gw_secret));
+                state.pool.release(b, true);
+            }
+            return;
+        };
+        if mtype == b'X' {
+            if let Some(b) = attached.take() {
+                state.pool.cancel_map.remove(&(gw_pid, gw_secret));
+                state.pool.release(b, true);
+            }
+            return;
+        }
+        let db = state.interner.resolve(tenant_id);
+        if attached.is_none() {
+            let Ok(cur_route) = state.control.resolve_and_wake(&db).await else {
+                let _ = client
+                    .write_all(
+                        &build_error_response("FATAL", "57P01", "tenant unavailable"),
+                        &state.io_buf_pool,
+                    )
+                    .await;
+                return;
+            };
+            let sem = state.pool.tenant_semaphore(&db);
+            let Ok(permit) = sem.acquire_owned().await else {
+                return;
+            };
+            let b = match state.write_gov.acquire(&db).await {
+                Ok(_wg) => match state.pool.acquire(&cur_route).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = client
+                            .write_all(&build_error_response("ERROR", "08006", &e), &state.io_buf_pool)
+                            .await;
+                        let _ = client
+                            .write_all(&build_ready_for_query(b'I'), &state.io_buf_pool)
+                            .await;
+                        continue;
+                    }
+                },
+                Err(e) => {
+                    let _ = client
+                        .write_all(&build_error_response("ERROR", "53300", &e), &state.io_buf_pool)
+                        .await;
+                    let _ = client
+                        .write_all(&build_ready_for_query(b'I'), &state.io_buf_pool)
+                        .await;
+                    continue;
+                }
+            };
+            state.pool.cancel_map.insert(
+                (gw_pid, gw_secret),
+                CancelTarget {
+                    host: b.host.clone(),
+                    port: b.port,
+                    backend_pid: b.backend_pid,
+                    backend_secret: b.backend_secret,
+                },
+            );
+            attached = Some(b);
+            attached_permit = Some(permit);
+        }
+        let Some(b) = attached.as_mut() else {
+            continue;
+        };
+
+        let mut skip_forward = false;
+        if mtype == b'P' {
+            if let Some(nul) = mbody.iter().position(|&x| x == 0) {
+                let name = String::from_utf8_lossy(&mbody[..nul]).into_owned();
+                if !name.is_empty() {
+                    prepared_stmts
+                        .get_or_insert_with(HashMap::new)
+                        .insert(name.clone(), mbody.clone());
+                    if let Some(existing) = b.prepared.get(&name) {
+                        if existing == &mbody {
+                            let _ = client.write_pg_packet(b'1', &[], &state.io_buf_pool).await;
+                            skip_forward = true;
+                        } else {
+                            let mut cls = Vec::with_capacity(name.len() + 2);
+                            cls.push(b'S');
+                            cls.extend_from_slice(name.as_bytes());
+                            cls.push(0);
+                            let _ = write_pg_packet(&mut b.stream, b'C', &cls).await;
+                            let _ = write_pg_packet(&mut b.stream, b'S', &[]).await;
+                            let _ = b.stream.flush().await;
+                            loop {
+                                match read_pg_packet(&mut b.stream).await {
+                                    Ok((bm, _)) if bm == b'Z' => break,
+                                    Ok(_) => continue,
+                                    Err(_) => break,
+                                }
+                            }
+                            b.prepared.insert(name, mbody.clone());
+                        }
+                    } else {
+                        b.prepared.insert(name, mbody.clone());
+                    }
+                }
+            }
+        } else if mtype == b'B' {
+            if let Some(p_nul) = mbody.iter().position(|&x| x == 0) {
+                let rest = &mbody[p_nul + 1..];
+                if let Some(s_nul) = rest.iter().position(|&x| x == 0) {
+                    let stmt_name = String::from_utf8_lossy(&rest[..s_nul]).into_owned();
+                    if !stmt_name.is_empty() && !b.prepared.contains_key(&stmt_name) {
+                        if let Some(map) = &prepared_stmts {
+                            if let Some(parse_body) = map.get(&stmt_name) {
+                                let _ = write_pg_packet(&mut b.stream, b'P', parse_body).await;
+                                let _ = write_pg_packet(&mut b.stream, b'S', &[]).await;
+                                let _ = b.stream.flush().await;
+                                loop {
+                                    match read_pg_packet(&mut b.stream).await {
+                                        Ok((bm, _)) if bm == b'Z' => break,
+                                        Ok(_) => continue,
+                                        Err(_) => break,
+                                    }
+                                }
+                                b.prepared.insert(stmt_name, parse_body.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        } else if mtype == b'C' && !mbody.is_empty() && mbody[0] == b'S' {
+            if let Some(nul) = mbody[1..].iter().position(|&x| x == 0) {
+                let name = String::from_utf8_lossy(&mbody[1..1 + nul]).into_owned();
+                if !name.is_empty() {
+                    b.prepared.remove(&name);
+                }
+            }
+        }
+
+        if !skip_forward && write_pg_packet(&mut b.stream, mtype, &mbody).await.is_err() {
+            let bad = attached.take().unwrap();
+            state.pool.cancel_map.remove(&(gw_pid, gw_secret));
+            state.pool.release(bad, true);
+            attached_permit.take();
+            continue;
+        }
+        if mtype == b'Q' || mtype == b'S' || mtype == b'H' {
+            let _ = b.stream.flush().await;
+            let mut tx_status = b'I';
+            let mut backend_err = false;
+            loop {
+                match read_pg_packet(&mut b.stream).await {
+                    Ok((bm, bbody)) => {
+                        if client
+                            .write_pg_packet(bm, &bbody, &state.io_buf_pool)
+                            .await
+                            .is_err()
+                        {
+                            backend_err = true;
+                            break;
+                        }
+                        if bm == b'Z' {
+                            if !bbody.is_empty() {
+                                tx_status = bbody[0];
+                            }
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        backend_err = true;
+                        break;
+                    }
+                }
+            }
+            let _ = client.flush().await;
+            if backend_err {
+                let bad = attached.take().unwrap();
+                state.pool.cancel_map.remove(&(gw_pid, gw_secret));
+                state.pool.release(bad, true);
+                attached_permit.take();
+                return;
+            }
+            if tx_status == b'I' {
+                let clean = attached.take().unwrap();
+                state.pool.cancel_map.remove(&(gw_pid, gw_secret));
+                state.pool.release(clean, false);
+                attached_permit.take();
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+async fn handle_prepared_sync<S: AsyncWrite + Unpin>(
+    client: &mut S,
+    b: &mut BackendConn,
+    prepared_stmts: &mut Option<HashMap<String, Vec<u8>>>,
+    mtype: u8,
+    mbody: &[u8],
+) -> bool {
+    let mut skip_forward = false;
+    if mtype == b'P' {
+        if let Some(nul) = mbody.iter().position(|&x| x == 0) {
+            let name = String::from_utf8_lossy(&mbody[..nul]).into_owned();
+            if !name.is_empty() {
+                prepared_stmts
+                    .get_or_insert_with(HashMap::new)
+                    .insert(name.clone(), mbody.to_vec());
+                if let Some(existing) = b.prepared.get(&name) {
+                    if existing.as_slice() == mbody {
+                        let _ = write_pg_packet(client, b'1', &[]).await;
+                        skip_forward = true;
+                    } else {
+                        let mut cls = Vec::with_capacity(name.len() + 2);
+                        cls.push(b'S');
+                        cls.extend_from_slice(name.as_bytes());
+                        cls.push(0);
+                        let _ = write_pg_packet(&mut b.stream, b'C', &cls).await;
+                        let _ = write_pg_packet(&mut b.stream, b'S', &[]).await;
+                        let _ = b.stream.flush().await;
+                        loop {
+                            match read_pg_packet(&mut b.stream).await {
+                                Ok((bm, _)) if bm == b'Z' => break,
+                                Ok(_) => continue,
+                                Err(_) => break,
+                            }
+                        }
+                        b.prepared.insert(name, mbody.to_vec());
+                    }
+                } else {
+                    b.prepared.insert(name, mbody.to_vec());
+                }
+            }
+        }
+    } else if mtype == b'B' {
+        if let Some(p_nul) = mbody.iter().position(|&x| x == 0) {
+            let rest = &mbody[p_nul + 1..];
+            if let Some(s_nul) = rest.iter().position(|&x| x == 0) {
+                let stmt_name = String::from_utf8_lossy(&rest[..s_nul]).into_owned();
+                if !stmt_name.is_empty() && !b.prepared.contains_key(&stmt_name) {
+                    if let Some(map) = prepared_stmts.as_ref() {
+                        if let Some(parse_body) = map.get(&stmt_name) {
+                            let _ = write_pg_packet(&mut b.stream, b'P', parse_body).await;
+                            let _ = write_pg_packet(&mut b.stream, b'S', &[]).await;
+                            let _ = b.stream.flush().await;
+                            loop {
+                                match read_pg_packet(&mut b.stream).await {
+                                    Ok((bm, _)) if bm == b'Z' => break,
+                                    Ok(_) => continue,
+                                    Err(_) => break,
+                                }
+                            }
+                            b.prepared.insert(stmt_name, parse_body.clone());
+                        }
+                    }
+                }
+            }
+        }
+    } else if mtype == b'C' && !mbody.is_empty() && mbody[0] == b'S' {
+        if let Some(nul) = mbody[1..].iter().position(|&x| x == 0) {
+            let name = String::from_utf8_lossy(&mbody[1..1 + nul]).into_owned();
+            if !name.is_empty() {
+                b.prepared.remove(&name);
+            }
+        }
+    }
+    skip_forward
+}
+
+#[allow(dead_code)]
 async fn serve_authenticated<S: AsyncRead + AsyncWrite + Unpin>(
     mut client: S,
     msg_len: usize,
@@ -627,7 +1574,6 @@ async fn serve_authenticated<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
 
-    // SCRAM-SHA-256 authentication
     if client.write_all(&build_auth_sasl()).await.is_err() {
         return;
     }
@@ -764,7 +1710,6 @@ async fn serve_authenticated<S: AsyncRead + AsyncWrite + Unpin>(
             return;
         }
 
-        // Enforce buffer budget for in-flight packet
         let pkt_bytes = 5 + mbody.len();
         if pkt_bytes > state.cfg.write_buffer_session_max || !state.buf_budget.try_reserve(pkt_bytes)
         {
@@ -802,7 +1747,6 @@ async fn serve_authenticated<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             };
 
-            // Determine ReadEngine vs WriteEngine for Simple Query ('Q')
             let mut use_read_engine = false;
             if mtype == b'Q' && state.cfg.read_engine_port > 0 {
                 if let Some(re) = &state.read_engine {
@@ -855,7 +1799,6 @@ async fn serve_authenticated<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                 }
             } else {
-                // Acquire WriteGovernor slot for write-engine work
                 match state.write_gov.acquire(&db).await {
                     Ok(_wg_permit) => state.pool.acquire(&cur_route).await,
                     Err(e) => Err(e),
@@ -891,72 +1834,8 @@ async fn serve_authenticated<S: AsyncRead + AsyncWrite + Unpin>(
             continue;
         };
 
-        let mut skip_forward = false;
-        if mtype == b'P' {
-            if let Some(nul) = mbody.iter().position(|&x| x == 0) {
-                let name = String::from_utf8_lossy(&mbody[..nul]).into_owned();
-                if !name.is_empty() {
-                    prepared_stmts
-                        .get_or_insert_with(HashMap::new)
-                        .insert(name.clone(), mbody.clone());
-                    if let Some(existing) = b.prepared.get(&name) {
-                        if existing == &mbody {
-                            let _ = write_pg_packet(&mut client, b'1', &[]).await;
-                            skip_forward = true;
-                        } else {
-                            let mut cls = Vec::with_capacity(name.len() + 2);
-                            cls.push(b'S');
-                            cls.extend_from_slice(name.as_bytes());
-                            cls.push(0);
-                            let _ = write_pg_packet(&mut b.stream, b'C', &cls).await;
-                            let _ = write_pg_packet(&mut b.stream, b'S', &[]).await;
-                            let _ = b.stream.flush().await;
-                            loop {
-                                match read_pg_packet(&mut b.stream).await {
-                                    Ok((bm, _)) if bm == b'Z' => break,
-                                    Ok(_) => continue,
-                                    Err(_) => break,
-                                }
-                            }
-                            b.prepared.insert(name, mbody.clone());
-                        }
-                    } else {
-                        b.prepared.insert(name, mbody.clone());
-                    }
-                }
-            }
-        } else if mtype == b'B' {
-            if let Some(p_nul) = mbody.iter().position(|&x| x == 0) {
-                let rest = &mbody[p_nul + 1..];
-                if let Some(s_nul) = rest.iter().position(|&x| x == 0) {
-                    let stmt_name = String::from_utf8_lossy(&rest[..s_nul]).into_owned();
-                    if !stmt_name.is_empty() && !b.prepared.contains_key(&stmt_name) {
-                        if let Some(map) = &prepared_stmts {
-                            if let Some(parse_body) = map.get(&stmt_name) {
-                                let _ = write_pg_packet(&mut b.stream, b'P', parse_body).await;
-                                let _ = write_pg_packet(&mut b.stream, b'S', &[]).await;
-                                let _ = b.stream.flush().await;
-                                loop {
-                                    match read_pg_packet(&mut b.stream).await {
-                                        Ok((bm, _)) if bm == b'Z' => break,
-                                        Ok(_) => continue,
-                                        Err(_) => break,
-                                    }
-                                }
-                                b.prepared.insert(stmt_name, parse_body.clone());
-                            }
-                        }
-                    }
-                }
-            }
-        } else if mtype == b'C' && !mbody.is_empty() && mbody[0] == b'S' {
-            if let Some(nul) = mbody[1..].iter().position(|&x| x == 0) {
-                let name = String::from_utf8_lossy(&mbody[1..1 + nul]).into_owned();
-                if !name.is_empty() {
-                    b.prepared.remove(&name);
-                }
-            }
-        }
+        let skip_forward =
+            handle_prepared_sync(&mut client, b, &mut prepared_stmts, mtype, &mbody).await;
 
         if !skip_forward && write_pg_packet(&mut b.stream, mtype, &mbody).await.is_err() {
             state.buf_budget.release(pkt_bytes);

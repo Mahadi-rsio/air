@@ -59,6 +59,9 @@ pub struct AdminHttpDeps {
     pub metering: Arc<MeteringLogger>,
     pub read_engine: Option<ReadEngineClient>,
     pub pageserver: Option<PageserverClient>,
+    pub io_buf_pool: Option<Arc<crate::unbuffered_tls::BufferPool>>,
+    #[cfg(feature = "dhat-heap")]
+    pub dhat_profiler: Arc<parking_lot::Mutex<Option<dhat::Profiler>>>,
 }
 
 impl AdminHttpDeps {
@@ -150,6 +153,18 @@ pub fn spawn_admin_http(addr: String, deps: Arc<AdminHttpDeps>, require_auth_all
                     }
                     ("GET", "/metrics") => {
                         let (wg_active, wg_queued, wg_enq, wg_rej, wg_to) = d.write_gov.snapshot();
+                        let (bp_borrows, bp_waits, bp_wait_us, bp_peak) = d
+                            .io_buf_pool
+                            .as_ref()
+                            .map(|p| {
+                                (
+                                    p.borrows.load(Ordering::Relaxed),
+                                    p.waits.load(Ordering::Relaxed),
+                                    p.wait_us.load(Ordering::Relaxed),
+                                    p.peak_in_use.load(Ordering::Relaxed),
+                                )
+                            })
+                            .unwrap_or((0, 0, 0, 0));
                         let txt = format!(
                             "air_gateway_active_clients {}\n\
                              air_gateway_total_connections {}\n\
@@ -157,13 +172,23 @@ pub fn spawn_admin_http(addr: String, deps: Arc<AdminHttpDeps>, require_auth_all
                              air_gateway_protocol_errors {}\n\
                              air_gateway_rate_limited {}\n\
                              air_gateway_backends {}\n\
+                             air_gateway_backend_opens_total {}\n\
+                             air_gateway_backend_open_us_total {}\n\
+                             air_gateway_pool_hits_total {}\n\
+                             air_gateway_pool_misses_total {}\n\
+                             air_gateway_pool_evictions_total {}\n\
                              air_gateway_routes {}\n\
                              air_gateway_write_active {}\n\
                              air_gateway_write_queued {}\n\
                              air_gateway_write_enqueued_total {}\n\
                              air_gateway_write_rejected_total {}\n\
                              air_gateway_write_timeouts_total {}\n\
+                             air_gateway_write_wait_us_total {}\n\
                              air_gateway_buffer_used_bytes {}\n\
+                             air_gateway_io_buf_pool_borrows_total {}\n\
+                             air_gateway_io_buf_pool_waits_total {}\n\
+                             air_gateway_io_buf_pool_wait_us_total {}\n\
+                             air_gateway_io_buf_pool_peak_in_use {}\n\
                              air_gateway_read_routed_total {}\n\
                              air_gateway_write_routed_total {}\n\
                              air_gateway_read_fallbacks_total {}\n\
@@ -174,19 +199,38 @@ pub fn spawn_admin_http(addr: String, deps: Arc<AdminHttpDeps>, require_auth_all
                             d.metrics.protocol_errors.load(Ordering::Relaxed),
                             d.metrics.rate_limited.load(Ordering::Relaxed),
                             d.pool.backend_count(),
+                            d.pool.opens.load(Ordering::Relaxed),
+                            d.pool.open_us.load(Ordering::Relaxed),
+                            d.pool.hits.load(Ordering::Relaxed),
+                            d.pool.misses.load(Ordering::Relaxed),
+                            d.pool.evictions.load(Ordering::Relaxed),
                             d.control.routes.len(),
                             wg_active,
                             wg_queued,
                             wg_enq,
                             wg_rej,
                             wg_to,
+                            d.write_gov.total_wait_us.load(Ordering::Relaxed),
                             d.buf_budget.used(),
+                            bp_borrows,
+                            bp_waits,
+                            bp_wait_us,
+                            bp_peak,
                             d.routing.read_routed.load(Ordering::Relaxed),
                             d.routing.write_routed.load(Ordering::Relaxed),
                             d.routing.fallbacks_to_write.load(Ordering::Relaxed),
                             d.metering.recorded.load(Ordering::Relaxed),
                         );
                         ("200 OK", "text/plain; version=0.0.4", txt)
+                    }
+                    ("POST", "/internal/dhat-dump") => {
+                        #[cfg(feature = "dhat-heap")]
+                        {
+                            let _ = d.dhat_profiler.lock().take();
+                            ("200 OK", "application/json", "{\"status\":\"dhat_dumped\"}\n".into())
+                        }
+                        #[cfg(not(feature = "dhat-heap"))]
+                        ("404 Not Found", "application/json", "{\"error\":\"dhat not enabled\"}\n".into())
                     }
                     ("POST", "/internal/cordon") => {
                         if require_auth_all && !d.is_authorized(&req) {

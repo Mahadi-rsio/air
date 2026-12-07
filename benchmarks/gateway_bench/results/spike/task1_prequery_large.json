@@ -1,0 +1,41 @@
+[
+  {
+    "timestamp": "2026-12-07T07:27:04Z",
+    "clients": 0,
+    "mem_current_mib": 16.2578125,
+    "mem_peak_mib": 19.546875,
+    "anon_mib": 13.046875,
+    "sock_mib": 0.04296875,
+    "slab_mib": 0.8009185791015625,
+    "file_mib": 0.01953125,
+    "open_fds": 154,
+    "rss_mib": 18.171875,
+    "cpu_percent": 62.12
+  },
+  {
+    "timestamp": "2026-12-07T07:27:57Z",
+    "clients": 1000,
+    "mem_current_mib": 74.20703125,
+    "mem_peak_mib": 79.0703125,
+    "anon_mib": 53.7578125,
+    "sock_mib": 0,
+    "slab_mib": 7.063407897949219,
+    "file_mib": 0.01953125,
+    "open_fds": 1316,
+    "rss_mib": 58.90625,
+    "cpu_percent": 0
+  },
+  {
+    "timestamp": "2026-12-07T07:29:28Z",
+    "clients": 4000,
+    "mem_current_mib": 137.92578125,
+    "mem_peak_mib": 141.30078125,
+    "anon_mib": 101.4609375,
+    "sock_mib": 0,
+    "slab_mib": 18.808120727539062,
+    "file_mib": 0.01953125,
+    "open_fds": 4311,
+    "rss_mib": 106.5546875,
+    "cpu_percent": 0.08
+  }
+]
