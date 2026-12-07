@@ -12,7 +12,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates \
-    && adduser -S -D -H -u 10001 airgw
+    && adduser -S -D -H -u 10001 airgw \
+    && mkdir -p /var/lib/air-gateway/metering \
+    && chown -R airgw /var/lib/air-gateway
 COPY --from=builder /out-air-rust-gateway /usr/local/bin/air-rust-gateway
 USER airgw
 EXPOSE 5432 8081
