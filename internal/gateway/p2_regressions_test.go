@@ -1431,6 +1431,11 @@ func TestP2_2_BatchDescribeSPromotionBeforeEviction(t *testing.T) {
 	if !pool.handleExtendedBatch(st, 'S', nil, &extBatch, &extBytes) {
 		t.Fatal("handleExtendedBatch failed")
 	}
+	for _, message := range extBatch[:cap(extBatch)] {
+		if message.body != nil {
+			t.Fatal("completed batch retained a frontend message payload")
+		}
+	}
 	<-clientDone
 	_ = clientGw.Close()
 	_ = backendGw.Close()

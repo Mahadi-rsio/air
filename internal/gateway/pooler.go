@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -1021,6 +1022,16 @@ func (p *TenantPool) authenticateClient(client net.Conn, startupUser, expectedPa
 	return p.authenticateClientWithHook(client, startupUser, expectedPass, gwPID, gwSecret, metrics, nil)
 }
 
+var pooledStartupPrefix = bytes.Join([][]byte{
+	BuildAuthOK(),
+	BuildParamStatus("server_version", "17.12"),
+	BuildParamStatus("client_encoding", "UTF8"),
+	BuildParamStatus("DateStyle", "ISO, MDY"),
+	BuildParamStatus("standard_conforming_strings", "on"),
+}, nil)
+
+var pooledStartupReady = BuildReadyForQuery('I')
+
 func (p *TenantPool) authenticateClientWithHook(client net.Conn, startupUser, expectedPass string, gwPID, gwSecret uint32, metrics *MetricsRegistry, postAuth func() error) bool {
 	if expectedPass == "" {
 		if metrics != nil {
@@ -1069,21 +1080,13 @@ func (p *TenantPool) authenticateClientWithHook(client net.Conn, startupUser, ex
 		}
 	}
 
-	msgs := [][]byte{
-		BuildAuthOK(),
-		BuildParamStatus("server_version", "17.12"),
-		BuildParamStatus("client_encoding", "UTF8"),
-		BuildParamStatus("DateStyle", "ISO, MDY"),
-		BuildParamStatus("standard_conforming_strings", "on"),
-		BuildBackendKeyData(gwPID, gwSecret),
-		BuildReadyForQuery('I'),
-	}
-	for _, msg := range msgs {
-		if _, err := client.Write(msg); err != nil {
-			return false
-		}
-	}
-	return true
+	keyData := BuildBackendKeyData(gwPID, gwSecret)
+	reply := make([]byte, 0, len(pooledStartupPrefix)+len(keyData)+len(pooledStartupReady))
+	reply = append(reply, pooledStartupPrefix...)
+	reply = append(reply, keyData...)
+	reply = append(reply, pooledStartupReady...)
+	_, err := client.Write(reply)
+	return err == nil
 }
 
 func (p *TenantPool) releaseCurrent(st *clientSessionState, dirty bool) {
@@ -2259,16 +2262,21 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 	var execSQLs []string
 	batchParsed := make(map[string]string)
 	batchPortals := make(map[string]string)
-	rejectBatchBeforeForward := func(sqlstate, msg, pq string) bool {
+	resetExtBatch := func() {
 		if st.bufTracker != nil {
 			st.bufTracker.ReleaseAll()
 		}
 		if cap(*extBatch) > 256 {
 			*extBatch = nil
 		} else {
+			// Reuse message slots without retaining their payloads on idle sessions.
+			clear(*extBatch)
 			*extBatch = (*extBatch)[:0]
 		}
 		*extBatchBytes = 0
+	}
+	rejectBatchBeforeForward := func(sqlstate, msg, pq string) bool {
+		resetExtBatch()
 		if _, err := st.client.Write(BuildErrorResponse("ERROR", sqlstate, msg)); err != nil {
 			return false
 		}
@@ -2783,18 +2791,6 @@ func (p *TenantPool) handleExtendedBatch(st *clientSessionState, terminatorType 
 		return 1
 	}
 
-	resetExtBatch := func() {
-		if st.bufTracker != nil {
-			st.bufTracker.ReleaseAll()
-		}
-		if cap(*extBatch) > 256 {
-			*extBatch = nil
-		} else {
-			*extBatch = (*extBatch)[:0]
-		}
-		*extBatchBytes = 0
-	}
-
 	if tryReadEngine {
 		reStart := time.Now()
 		if st.metrics != nil {
@@ -3158,13 +3154,6 @@ func (p *TenantPool) ServeClientWithPostAuth(client net.Conn, startupUser, expec
 	if sessMaxMsgs <= 0 {
 		sessMaxMsgs = 4096
 	}
-	var tracker *SessionBufferTracker
-	if bufBudget != nil {
-		tracker = bufBudget.NewSession(sessMaxBytes, sessMaxMsgs)
-	} else {
-		tracker = NewBufferBudget(0).NewSession(sessMaxBytes, sessMaxMsgs)
-	}
-
 	baseCtx := p.poolCtx
 	if baseCtx == nil {
 		baseCtx = context.Background()
@@ -3182,7 +3171,6 @@ func (p *TenantPool) ServeClientWithPostAuth(client net.Conn, startupUser, expec
 		sessionCtx:    sessCtx,
 		sessionCancel: sessCancel,
 		txStatus:      'I',
-		bufTracker:    tracker,
 		touchActivity: touchActivity,
 	}
 	if cancelReg != nil {
@@ -3239,6 +3227,9 @@ func (p *TenantPool) ServeClientWithPostAuth(client net.Conn, startupUser, expec
 				return
 			}
 		case 'P', 'B', 'D', 'E', 'C':
+			if st.bufTracker == nil {
+				st.bufTracker = bufBudget.NewSession(sessMaxBytes, sessMaxMsgs)
+			}
 			pktBytes := 5 + len(mbody)
 			if err := st.bufTracker.Reserve(pktBytes); err != nil {
 				releaseSlab()

@@ -44,7 +44,7 @@ func (p *peekableTLSConn) Read(b []byte) (int, error) {
 	if len(p.buf) > 0 {
 		n := copy(b, p.buf)
 		if n == len(p.buf) {
-			p.buf = p.buf[:0]
+			p.buf = nil
 		} else {
 			p.buf = p.buf[n:]
 		}
@@ -64,7 +64,7 @@ func (p *peekableTLSConn) Read(b []byte) (int, error) {
 	if len(p.buf) > 0 {
 		n := copy(b, p.buf)
 		if n == len(p.buf) {
-			p.buf = p.buf[:0]
+			p.buf = nil
 		} else {
 			p.buf = p.buf[n:]
 		}

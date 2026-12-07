@@ -22,6 +22,34 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+type startupDeadlineConn struct {
+	net.Conn
+	deadline time.Time
+}
+
+func (c *startupDeadlineConn) SetDeadline(deadline time.Time) error {
+	c.deadline = deadline
+	return c.Conn.SetDeadline(deadline)
+}
+
+func TestClientStartupTimeoutIncludesQueueTime(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+
+	cfg := DefaultConfig()
+	cfg.AuthTimeoutMS = 100
+	metrics := NewMetricsRegistry(1, 1, 1)
+	acceptedAt := time.Now().Add(-time.Second)
+	tracked := &startupDeadlineConn{Conn: server}
+	if _, ok := ReadClientStartup(tracked, acceptedAt, cfg, nil, metrics); ok {
+		t.Fatal("accepted an expired startup")
+	}
+	if want := acceptedAt.Add(100 * time.Millisecond); !tracked.deadline.Equal(want) {
+		t.Fatalf("startup deadline = %s, want %s", tracked.deadline, want)
+	}
+}
+
 func TestConfigParsing(t *testing.T) {
 	args := []string{
 		"--gateway-addr", "0.0.0.0:6432",

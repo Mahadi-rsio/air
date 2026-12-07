@@ -278,7 +278,36 @@ func main() {
 
 	preAuthLimiter := gateway.NewIPTokenBucketLimiter(cfg.PreAuthRatePerSec, cfg.PreAuthBurst, cfg.PreAuthMaxTrackedIPs)
 	rejector := newRejectorPool(8, 256)
-	var clientsWG sync.WaitGroup
+	const startupWorkers = 32
+	type pendingStartup struct {
+		conn       net.Conn
+		acceptedAt time.Time
+	}
+	pending := make(chan pendingStartup, 2*startupWorkers)
+	startupCtx, stopStartup := context.WithCancel(context.Background())
+	defer stopStartup()
+	var startupWG, clientsWG sync.WaitGroup
+	for range startupWorkers {
+		startupWG.Go(func() {
+			for job := range pending {
+				if startupCtx.Err() != nil {
+					_ = job.conn.Close()
+					metrics.ReleaseGlobal()
+					continue
+				}
+				stopClose := context.AfterFunc(startupCtx, func() { _ = job.conn.Close() })
+				startup, ok := gateway.ReadClientStartup(job.conn, job.acceptedAt, cfg, &tlsCtx, metrics)
+				if !stopClose() || !ok {
+					_ = job.conn.Close()
+					metrics.ReleaseGlobal()
+					continue
+				}
+				clientsWG.Go(func() {
+					gateway.ServeClientStartup(startup, cfg, discovery, pools, metrics, cancelReg, cancelRouter, lifecycle)
+				})
+			}
+		})
+	}
 	for running.Load() {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -287,9 +316,7 @@ func main() {
 			}
 			continue
 		}
-		if tc, ok := conn.(*net.TCPConn); ok {
-			_ = tc.SetNoDelay(true)
-		}
+		acceptedAt := time.Now()
 		if preAuthLimiter != nil && conn.RemoteAddr() != nil && !preAuthLimiter.Allow(conn.RemoteAddr().String()) {
 			rejector.Enqueue(conn)
 			continue
@@ -298,14 +325,18 @@ func main() {
 			rejector.Enqueue(conn)
 			continue
 		}
-		clientsWG.Add(1)
-		go func(c net.Conn) {
-			defer clientsWG.Done()
-			gateway.HandleClientConnectionWithLifecycle(c, cfg, &tlsCtx, discovery, pools, metrics, cancelReg, cancelRouter, lifecycle)
-		}(conn)
+		select {
+		case pending <- pendingStartup{conn: conn, acceptedAt: acceptedAt}:
+		default:
+			metrics.ReleaseRejectedGlobal()
+			rejector.Enqueue(conn)
+		}
 	}
 
 	log.Println("[air-gateway] shutting down, draining active client sessions...")
+	stopStartup()
+	close(pending)
+	startupWG.Wait()
 	rejector.CloseAndWait()
 	done := make(chan struct{})
 	go func() {
@@ -381,7 +412,7 @@ func newRejectorPool(workers, queueSize int) *rejectorPool {
 		rp.wg.Add(1)
 		go func() {
 			defer rp.wg.Done()
-			errPkt := gateway.BuildErrorResponse("FATAL", "53300", "sorry, too many clients already (gateway global connection limit reached)")
+			errPkt := gateway.BuildErrorResponse("FATAL", "53300", "sorry, too many clients already (gateway admission limit reached)")
 			for conn := range rp.ch {
 				_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 				_, _ = conn.Write(errPkt)

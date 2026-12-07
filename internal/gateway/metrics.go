@@ -291,6 +291,14 @@ func (m *MetricsRegistry) ReleaseGlobal() {
 	}
 }
 
+// ReleaseRejectedGlobal returns a reserved slot for a connection rejected before startup.
+func (m *MetricsRegistry) ReleaseRejectedGlobal() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.activeGlobalConns--
+	m.rejectedGlobalConns++
+}
+
 // ActiveClients returns the current number of active client connections.
 func (m *MetricsRegistry) ActiveClients() int64 {
 	if m == nil {

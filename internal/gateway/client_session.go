@@ -115,9 +115,29 @@ func HandleClientConnectionWithLifecycle(
 	cancelRouter *CancelRouter,
 	lifecycle *GatewayLifecycle,
 ) {
-	defer metrics.ReleaseGlobal()
-	defer conn.Close()
+	startup, ok := ReadClientStartup(conn, time.Now(), cfg, tlsCtx, metrics)
+	if !ok {
+		metrics.ReleaseGlobal()
+		_ = conn.Close()
+		return
+	}
+	ServeClientStartup(startup, cfg, discovery, pools, metrics, cancelReg, cancelRouter, lifecycle)
+}
 
+// ClientStartup holds the connection and first PostgreSQL header after optional TLS negotiation.
+type ClientStartup struct {
+	rawConn       net.Conn
+	conn          net.Conn
+	msgLen        uint32
+	code          uint32
+	sniHost       string
+	tlsNegotiated bool
+}
+
+// ReadClientStartup negotiates TLS and reads the first PostgreSQL header.
+// The caller owns conn and its admission slot until it hands startup to ServeClientStartup.
+func ReadClientStartup(conn net.Conn, acceptedAt time.Time, cfg Config, tlsCtx *TLSContext, metrics *MetricsRegistry) (ClientStartup, bool) {
+	rawConn := conn
 	// Cap per-connection kernel TCP socket buffers to keep cgroup RAM low at high concurrency.
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
@@ -126,13 +146,13 @@ func HandleClientConnectionWithLifecycle(
 	}
 
 	if cfg.AuthTimeoutMS > 0 {
-		_ = conn.SetDeadline(time.Now().Add(time.Duration(cfg.AuthTimeoutMS) * time.Millisecond))
+		_ = conn.SetDeadline(acceptedAt.Add(time.Duration(cfg.AuthTimeoutMS) * time.Millisecond))
 	}
 
 	var hdr [8]byte
 	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
 		metrics.RecordTimeout()
-		return
+		return ClientStartup{}, false
 	}
 	msgLen := binary.BigEndian.Uint32(hdr[0:4])
 	code := binary.BigEndian.Uint32(hdr[4:8])
@@ -144,16 +164,16 @@ func HandleClientConnectionWithLifecycle(
 	for pre := 0; pre < 2; pre++ {
 		if msgLen == 8 && code == GSSENCRequestCode {
 			if _, err := conn.Write([]byte{'N'}); err != nil {
-				return
+				return ClientStartup{}, false
 			}
 		} else if msgLen == 8 && code == SSLRequestCode && !tlsNegotiated {
 			if _, err := conn.Write([]byte{'S'}); err != nil {
-				return
+				return ClientStartup{}, false
 			}
 			tlsConn, sni, err := tlsCtx.UpgradeConn(conn)
 			if err != nil {
 				metrics.RecordProtocolError()
-				return
+				return ClientStartup{}, false
 			}
 			conn = newPeekableTLSConn(tlsConn)
 			sniHost = sni
@@ -162,12 +182,31 @@ func HandleClientConnectionWithLifecycle(
 			break
 		}
 		if _, err := io.ReadFull(conn, hdr[:]); err != nil {
-			return
+			return ClientStartup{}, false
 		}
 		msgLen = binary.BigEndian.Uint32(hdr[0:4])
 		code = binary.BigEndian.Uint32(hdr[4:8])
 	}
 
+	return ClientStartup{rawConn: rawConn, conn: conn, msgLen: msgLen, code: code, sniHost: sniHost, tlsNegotiated: tlsNegotiated}, true
+}
+
+// ServeClientStartup takes ownership of the connection and its gateway admission slot.
+func ServeClientStartup(
+	startup ClientStartup,
+	cfg Config,
+	discovery *TenantDiscovery,
+	pools *PoolManager,
+	metrics *MetricsRegistry,
+	cancelReg *CancelRegistry,
+	cancelRouter *CancelRouter,
+	lifecycle *GatewayLifecycle,
+) {
+	defer metrics.ReleaseGlobal()
+	defer startup.rawConn.Close()
+
+	conn, msgLen, code := startup.conn, startup.msgLen, startup.code
+	sniHost, tlsNegotiated := startup.sniHost, startup.tlsNegotiated
 	if msgLen == 16 && code == CancelRequestCode {
 		forwardCancelRequest(conn, cancelReg, cancelRouter)
 		return
