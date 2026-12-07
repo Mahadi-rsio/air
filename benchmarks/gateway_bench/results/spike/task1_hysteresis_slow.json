@@ -1,0 +1,93 @@
+[
+  {
+    "timestamp": "2026-12-07T07:33:43Z",
+    "clients": 0,
+    "mem_current_mib": 15.52734375,
+    "mem_peak_mib": 19.56640625,
+    "anon_mib": 14.5,
+    "sock_mib": 0,
+    "slab_mib": 0.342803955078125,
+    "file_mib": 0,
+    "open_fds": 29,
+    "rss_mib": 19.54296875,
+    "cpu_percent": 0
+  },
+  {
+    "timestamp": "2026-12-07T07:34:24Z",
+    "clients": 1000,
+    "mem_current_mib": 40.3046875,
+    "mem_peak_mib": 44.23046875,
+    "anon_mib": 34.51171875,
+    "sock_mib": 0,
+    "slab_mib": 5.052833557128906,
+    "file_mib": 0,
+    "open_fds": 1285,
+    "rss_mib": 39.5546875,
+    "cpu_percent": 0.1
+  },
+  {
+    "timestamp": "2026-12-07T07:35:21Z",
+    "clients": 4000,
+    "mem_current_mib": 110.69140625,
+    "mem_peak_mib": 114.05859375,
+    "anon_mib": 92.46484375,
+    "sock_mib": 0,
+    "slab_mib": 17.20293426513672,
+    "file_mib": 0,
+    "open_fds": 4285,
+    "rss_mib": 97.609375,
+    "cpu_percent": 0
+  },
+  {
+    "timestamp": "2026-12-07T07:36:26Z",
+    "clients": 8000,
+    "mem_current_mib": 205.421875,
+    "mem_peak_mib": 208.5390625,
+    "anon_mib": 168.4921875,
+    "sock_mib": 0,
+    "slab_mib": 34.535438537597656,
+    "file_mib": 0,
+    "open_fds": 8285,
+    "rss_mib": 173.58203125,
+    "cpu_percent": 0
+  },
+  {
+    "timestamp": "2026-12-07T07:37:16Z",
+    "clients": 10000,
+    "mem_current_mib": 247.2265625,
+    "mem_peak_mib": 256,
+    "anon_mib": 207.95703125,
+    "sock_mib": 0,
+    "slab_mib": 38.17024230957031,
+    "file_mib": 0,
+    "open_fds": 9564,
+    "rss_mib": 1.04296875,
+    "cpu_percent": 0
+  },
+  {
+    "timestamp": "2026-12-07T07:37:33Z",
+    "clients": 4000,
+    "mem_current_mib": 0,
+    "mem_peak_mib": 0,
+    "anon_mib": 0,
+    "sock_mib": 0,
+    "slab_mib": 0,
+    "file_mib": 0,
+    "open_fds": 0,
+    "rss_mib": 0,
+    "cpu_percent": 0
+  },
+  {
+    "timestamp": "2026-12-07T07:38:03Z",
+    "clients": 0,
+    "mem_current_mib": 0,
+    "mem_peak_mib": 0,
+    "anon_mib": 0,
+    "sock_mib": 0,
+    "slab_mib": 0,
+    "file_mib": 0,
+    "open_fds": 0,
+    "rss_mib": 0,
+    "cpu_percent": 0
+  }
+]

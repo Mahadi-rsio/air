@@ -2,7 +2,7 @@ app = "air-pg-gateway"
 primary_region = "sin"
 
 [build]
-  dockerfile = "../../gateway/Dockerfile"
+  dockerfile = "../../gateway/rust/Dockerfile"
 
 [env]
   AIR_MESH_TLS_CA = "/run/air-tls/ca.crt"
@@ -19,9 +19,9 @@ primary_region = "sin"
   AIR_POOL_MODE = "true"
   AIR_REQUIRE_TLS = "true"
   AIR_POOL_MAX_BACKENDS = "4"
-  AIR_MAX_AGGREGATE_BACKENDS = "4096"
-  AIR_MAX_CLIENT_CONNS = "4000"
-  AIR_MAX_TENANT_CLIENT_CONNS = "10000"
+  AIR_MAX_AGGREGATE_BACKENDS = "512"
+  AIR_MAX_CLIENT_CONNS = "8000"
+  AIR_MAX_TENANT_CLIENT_CONNS = "8000"
   AIR_BILLING_ENABLED = "true"
   AIR_METERING_LOG_DIR = "/var/lib/air-gateway/metering"
   AIR_METERING_MAX_SPOOL_BYTES = "268435456"
@@ -31,8 +31,6 @@ primary_region = "sin"
   AIR_WRITE_BUFFER_GLOBAL_MAX = "16777216"
   AIR_WRITE_QUEUE_MAX_BYTES = "16777216"
   AIR_WRITE_BUFFER_SESSION_MAX = "2097152"
-  GOGC = "100"
-  GOMEMLIMIT = "200MiB"
 
 [mounts]
   source = "air_gateway_metering"

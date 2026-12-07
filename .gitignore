@@ -11,3 +11,8 @@ gateway/gateway_test
 gateway/build/
 __pycache__/
 *.pyc
+
+# Gateway bench generated certs
+benchmarks/gateway_bench/certs/*.key
+benchmarks/gateway_bench/certs/*.crt
+benchmarks/gateway_bench/certs/*.srl
